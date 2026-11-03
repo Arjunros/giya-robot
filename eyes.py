@@ -1,9 +1,4 @@
-import sys, os, glob
-# Use the project venv's packages when present (older installs run the system
-# python3). Globbed, so it works on any Python version and any username.
-for _sp in glob.glob(os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                                  "venv", "lib", "python3*", "site-packages")):
-    sys.path.insert(0, _sp)
+
 import board
 import neopixel
 import threading

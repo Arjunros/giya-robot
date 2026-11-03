@@ -1,5 +1,7 @@
 import time, os, threading, struct, subprocess, re, difflib
 from server import start_server, send_to_esp32
+import server
+from settings import load_settings
 from audio_utils import record_audio, speak, spoke_since
 from qa_store import find_answer, save_qa
 from face_utils import scan_face_from_camera
@@ -17,6 +19,39 @@ joy_axis     = [0] * 8
 joy_buttons  = [0] * 15
 joy_dir      = "stop"
 joy_speed    = 70
+
+# Gamepad action buttons. Override in settings.json, e.g.
+#   "joy_buttons": {"obstacle": 4, "mode": 5, "run": 10, "loop": 11}
+# Find your pad's numbers with:  jstest /dev/input/js0
+# Each press of mode/run/loop cycles 1 -> 2 -> 3 -> 1.
+JOY_ACTION_DEFAULTS = {"obstacle": 4, "mode": 5, "run": 10, "loop": 11}
+JOY_ACTION_COUNT    = 3
+
+
+def _joy_action_map():
+    m = dict(JOY_ACTION_DEFAULTS)
+    try:
+        m.update({k: int(v) for k, v in
+                  (load_settings().get("joy_buttons") or {}).items()})
+    except Exception as e:
+        print(f"[JOY] bad joy_buttons in settings.json: {e}")
+    return {btn: action for action, btn in m.items()}
+
+
+def _say(text):
+    threading.Thread(target=speak, args=(text,), daemon=True).start()
+
+
+def joy_action(action):
+    if action == "obstacle":
+        on = server.set_obstacle_avoidance(not server.hardware_enabled,
+                                           source="gamepad")
+        _say(f"Obstacle avoidance {'on' if on else 'off'}")
+    elif action in ("mode", "run", "loop"):
+        cur = server.app_actions.get(action) or 0
+        n = cur % JOY_ACTION_COUNT + 1
+        server.run_app_action(action, n, source="gamepad")
+        _say(f"{action} {n}")
 
 # ── Factory defaults ───────────────────────────────────────
 FACTORY_ROBOT_NAME = "Giya"
@@ -426,6 +461,12 @@ def joystick_loop():
                     continue
 
                 if etype == 2:
+                    # joystick_actions hook: stick use while 1/3 held
+                    try:
+                        import joystick_actions
+                        joystick_actions.axis(number, value)
+                    except Exception:
+                        pass
                     if number < len(joy_axis):
                         joy_axis[number] = value
 
@@ -461,11 +502,21 @@ def joystick_loop():
                             last_servo_time = time.time()
 
                 elif etype == 1:
+                    # joystick_actions hook: buttons 4/3/0/1 (obstacle, mode, run, loop)
+                    try:
+                        import joystick_actions
+                        if joystick_actions.handle(number, value):
+                            continue
+                    except Exception as _je:
+                        print(f"[JOY] action error: {_je}")
                     if number < len(joy_buttons):
                         joy_buttons[number] = value
 
                     if value == 1:
-                        if number == 0:
+                        action = _joy_action_map().get(number)
+                        if action:
+                            joy_action(action)
+                        elif number == 0:
                             joy_dir = "stop"
                             send_to_esp32("MOVE:stop")
                             set_eye("idle")

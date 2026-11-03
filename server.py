@@ -388,12 +388,18 @@ def index():
 def require_control_session(f):
     @wraps(f)
     def wrapper(*args, **kwargs):
+        # settings.json "require_control_session": false turns the lock off
+        # completely. The current app only half-implements sessions: it sends
+        # session_id on /status but not on /obstacle_avoidance and friends.
+        if not load_settings().get("require_control_session", True):
+            return f(*args, **kwargs)
         session = control_session.get_active_session()
         if session is None:
             return jsonify({"status": "error",
                             "message": "no_active_control_session"}), 423
         body = request.get_json(silent=True) or {}
-        provided = request.args.get('session_id') or body.get('session_id')
+        provided = (request.values.get('session_id')
+                    or body.get('session_id'))
         if provided != session['session_id']:
             return jsonify({"status": "error",
                             "message": "invalid_or_foreign_session"}), 423
@@ -437,7 +443,7 @@ def control_acquire():
 @app.route('/control/heartbeat', methods=['POST', 'GET'])
 def control_heartbeat():
     body = request.get_json(silent=True) or {}
-    session_id = request.args.get('session_id') or body.get('session_id')
+    session_id = request.values.get('session_id') or body.get('session_id')
     if not session_id or not control_session.heartbeat(session_id):
         # The session is gone. Almost always one of two things: the robot
         # restarted (sessions live in memory and are deliberately cleared, so
@@ -460,7 +466,7 @@ def control_heartbeat():
 @app.route('/control/release', methods=['POST', 'GET'])
 def control_release():
     body = request.get_json(silent=True) or {}
-    session_id = request.args.get('session_id') or body.get('session_id')
+    session_id = request.values.get('session_id') or body.get('session_id')
     if not session_id or not control_session.release(session_id):
         return jsonify({"status": "error", "message": "invalid_session"}), 423
     print(f"[CONTROL] released — session={session_id}")
@@ -490,6 +496,8 @@ def status():
     # exactly once, to the client that just succeeded at /control/acquire.
     active = control_session.get_active_session()
     response["controller_active"] = active is not None
+    response["obstacle_avoidance"] = hardware_enabled
+    response.update({k: v for k, v in app_actions.items() if v is not None})
     response["session_expires_in"] = control_session.time_remaining()
 
     # Factory identity, merged from robot_identity.json. Omitted ENTIRELY when
@@ -1095,6 +1103,23 @@ def handle_volume():
     return jsonify({"status": "ok", "volume": value, "applied": ok}), 200
 
 # ── Hardware Toggle ────────────────────────────────────────
+def set_obstacle_avoidance(enabled, source="app"):
+    """Shared by the app route and the gamepad (main.py)."""
+    global hardware_enabled
+    hardware_enabled = bool(enabled)
+    print(f"[HARDWARE] {'Enabled' if hardware_enabled else 'Disabled'} "
+          f"(from {source})")
+    send_to_esp32(f"HARDWARE:{'ON' if hardware_enabled else 'OFF'}")
+    # joystick_actions hook: announce the app's obstacle switch too
+    try:
+        import joystick_actions
+        joystick_actions._say("Obstacle avoidance " +
+                              ("on" if hardware_enabled else "off"))
+    except Exception as _je:
+        print(f"[HARDWARE] announce failed: {_je}")
+    return hardware_enabled
+
+
 @app.route('/hardware', methods=['GET'])
 @app.route('/obstacle_avoidance', methods=['GET'])
 @require_control_session
@@ -1110,14 +1135,11 @@ def handle_hardware():
     UI and nothing reached the robot. "up" means enabled, matching the
     slider-style control the app uses.
     """
-    global hardware_enabled
     raw = (request.args.get('state')
            or request.args.get('value')
            or 'on').strip().lower()
-    hardware_enabled = raw in ('on', 'up', 'true', 'yes', '1', 'enabled')
-    print(f"[HARDWARE] {'Enabled' if hardware_enabled else 'Disabled'} "
-          f"(from {raw!r})")
-    send_to_esp32(f"HARDWARE:{'ON' if hardware_enabled else 'OFF'}")
+    set_obstacle_avoidance(raw in ('on', 'up', 'true', 'yes', '1', 'enabled'),
+                           source=repr(raw))
     return jsonify({"status": "ok", "hardware": hardware_enabled,
                     "obstacle_avoidance": hardware_enabled}), 200
 
@@ -1428,6 +1450,45 @@ def handle_restart():
         subprocess.run(["sudo", "/sbin/reboot"])
     threading.Thread(target=do_restart, daemon=True).start()
     return jsonify({"status": "ok", "message": "Restarting..."}), 200
+
+# ── App actions: Mode / Run / Loop ─────────────────────────
+# The app's control screen sends
+#     /mode?value=Mode 1   /run?value=Run 2   /loop?value=Loop 3
+# These used to 404. Each is forwarded to the ESP32 as MODE:<n>, RUN:<n>,
+# LOOP:<n> and remembered so /status can report it. What each number should
+# actually DO goes in ACTION_HANDLERS below (empty = forward only).
+import re
+app_actions = {"mode": None, "run": None, "loop": None}
+
+# (kind, number) -> function to run on the Pi. Example:
+#     ("loop", 1): lambda: handle_loop_start(),
+ACTION_HANDLERS = {}
+
+
+def run_app_action(kind, n, source="app"):
+    """Shared by the app route and the gamepad (main.py)."""
+    app_actions[kind] = n
+    print(f"[ACTION] {kind.upper()} {n} (from {source})")
+    send_to_esp32(f"{kind.upper()}:{n}")
+    handler = ACTION_HANDLERS.get((kind, n))
+    if handler:
+        threading.Thread(target=handler, daemon=True).start()
+
+
+@app.route('/mode', methods=['GET'])
+@app.route('/run', methods=['GET'])
+@app.route('/loop', methods=['GET'])
+@require_control_session
+def handle_app_action():
+    kind = request.path.strip('/')
+    raw = request.args.get('value', '')
+    m = re.search(r'(\d+)', raw)
+    if not m:
+        return jsonify({"status": "error",
+                        "message": f"no number in value {raw!r}"}), 400
+    run_app_action(kind, int(m.group(1)), source=repr(raw))
+    return jsonify({"status": "ok", kind: int(m.group(1))}), 200
+
 
 @app.errorhandler(404)
 def _log_unknown_route(e):
