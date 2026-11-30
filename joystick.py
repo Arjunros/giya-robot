@@ -23,7 +23,7 @@ import time
 import threading
 
 JOYSTICK_DEV = "/dev/input/js0"
-SERIAL_PORT  = "/dev/ttyAMA10"
+SERIAL_PORT  = "/dev/ttyAMA0"   # GPIO14/15, same port server.py uses
 BAUD_RATE    = 115200
 DEADZONE     = 5000   # ignore small movements
 
