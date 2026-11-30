@@ -64,6 +64,58 @@ def set_app_connected(connected):
 _running = False
 _thread  = None
 
+
+# ── "Waiting for the app" animation ───────────────────────────────────
+# While no phone is connected, a glowing comet circles each ring with a
+# fading tail. The colour drifts slowly between amber and red (the same
+# warm "not connected" colours as before, so it still reads as "connect
+# me"), the two eyes turn in opposite directions like a mirror image, and
+# every few seconds both eyes blink.
+COMET_FRAME_S   = 0.04       # 25 frames per second
+COMET_SPEED     = 0.22       # LEDs per frame: about 1.6 turns per second
+COMET_TAIL      = 4.0        # tail length in LEDs
+COMET_GLOW      = 0.06       # dim glow on the rest of the ring
+BLINK_EVERY     = 150        # frames between blinks (about 6 s)
+BLINK_FRAMES    = 8          # blink length (about 0.3 s)
+AMBER = (255, 150, 0)
+RED   = (255, 25, 0)
+
+
+def _mix(a, b, t):
+    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(3))
+
+
+def _comet_ring(head, colour, reverse):
+    px = []
+    for i in range(NUM_LEDS):
+        # distance from the head, measured backwards along the tail
+        d = (head - i) % NUM_LEDS if not reverse else (i - head) % NUM_LEDS
+        if d > NUM_LEDS - 1:                          # LED just ahead: fade in
+            k = NUM_LEDS - d
+        else:
+            k = max(0.0, 1.0 - d / COMET_TAIL) ** 2   # bright head, soft tail
+        k = max(k, COMET_GLOW)
+        px.append(tuple(int(c * k) for c in colour))
+    return px
+
+
+def _comet_frame(step):
+    head = (step * COMET_SPEED) % NUM_LEDS
+    # amber -> red -> amber, about every 8 s
+    colour = _mix(AMBER, RED, (1 - math.cos(step * 0.02)) / 2)
+    # blink: quick fade out and back in
+    b = step % BLINK_EVERY
+    if b < BLINK_FRAMES:
+        dim = abs(math.cos(math.pi * b / BLINK_FRAMES))
+        colour = tuple(int(c * dim) for c in colour)
+    left = _comet_ring(head, colour, reverse=False)
+    right = _comet_ring((NUM_LEDS - head) % NUM_LEDS, colour, reverse=True)
+    for i in range(NUM_LEDS):
+        left_eye[i] = left[i]
+        right_eye[i] = right[i]
+    left_eye.show()
+    right_eye.show()
+
 def _show(color_l, color_r=None):
     if color_r is None:
         color_r = color_l
@@ -83,9 +135,10 @@ def _eye_loop():
                 if _app_connected:
                     k = max(0.05, val / 120)          # same breathing as before
                     _show(tuple(int(c * k) for c in _idle_color))  # slider colour
+                    time.sleep(0.05)
                 else:
-                    _show((max(5, val * 2), max(2, int(val * 0.7)), 0))  # orange
-                time.sleep(0.05)
+                    _comet_frame(_step)       # "waiting for the app" animation
+                    time.sleep(COMET_FRAME_S)
 
             elif s == "eyes1":
                 val = int((1 + math.sin(_step * 0.06)) * 80)
