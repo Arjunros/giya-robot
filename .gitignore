@@ -28,3 +28,8 @@ __pycache__/
 venv/
 *.tar.gz*
 *.2026-*
+
+# OTA / installers
+.ota_announced
+*.bak
+*.bak-*

@@ -574,6 +574,12 @@ def listening_loop():
     print("[MAIN] Giya ready. Listening for wake word...")
     set_eye("speaking")
     speak("Hello, I am Giya, your robot assistant.")
+    # Say so once if an over-the-air update was just installed (ota_announce.py).
+    try:
+        from ota_announce import say_if_updated
+        say_if_updated(speak)
+    except Exception as e:
+        print(f"[OTA] announce: {e}")
     set_eye("idle")
 
     # The speech worker was already started above, so the model is warm.

@@ -955,6 +955,105 @@ def request_internet_wifi(ssid, password, session_id):
     return True, "connecting"
 
 
+# ══════════════════════════════════════════════════════════════════════
+# HOTSPOT NAME / PASSWORD FROM THE APP
+#
+# GET /settings?ap_ssid=<name>&ap_password=<pass>&session_id=...
+# POST /hotspot {"ssid", "password", "session_id"}
+# Renames the AP-mode connection on AP_IFACE (and optionally changes its
+# password), then restarts it. The phone loses the hotspot, so the change runs
+# 2 s after the reply. If the new hotspot does not come up, the old name and
+# password are put back. Needs the app's control session.
+# ══════════════════════════════════════════════════════════════════════
+_ap_lock = threading.Lock()
+
+
+def _hotspot_conn():
+    """(uuid, ssid) of the hotspot connection on AP_IFACE, or (None, None)."""
+    best = None
+    out = _nm("-t", "-f", "UUID,TYPE,DEVICE", "connection", "show").stdout
+    for line in out.splitlines():
+        parts = line.split(":")
+        if len(parts) < 3 or parts[1] not in ("802-11-wireless", "wifi"):
+            continue
+        uuid, dev = parts[0], parts[2]
+        g = _nm("-g", "802-11-wireless.mode,connection.interface-name,"
+                "802-11-wireless.ssid", "connection", "show", uuid).stdout.split("\n")
+        if len(g) < 3 or g[0].strip() != "ap":
+            continue
+        rank = (dev == AP_IFACE, g[1].strip() == AP_IFACE)   # active one first
+        if best is None or rank > best[0]:
+            best = (rank, uuid, g[2].strip())
+    return (best[1], best[2]) if best else (None, None)
+
+
+def _change_hotspot(ssid, password):
+    with _ap_lock:
+        time.sleep(2)                    # the app gets its reply before the drop
+        uuid, old_ssid = _hotspot_conn()
+        if not uuid:
+            print("[HOTSPOT] no hotspot connection found")
+            _announce("Could not change the hotspot.")
+            return
+        old_psk = _nm("-s", "-g", "802-11-wireless-security.psk",
+                      "connection", "show", uuid).stdout.strip()
+        print(f"[HOTSPOT] '{old_ssid}' -> '{ssid}'"
+              + (" (new password)" if password else ""))
+        args = ["connection", "modify", uuid,
+                "802-11-wireless.ssid", ssid, "connection.id", ssid]
+        if password:
+            args += ["wifi-sec.key-mgmt", "wpa-psk", "wifi-sec.psk", password]
+        r = _nm(*args)
+        if r.returncode == 0:
+            r = _nm("connection", "up", uuid)
+        if r.returncode == 0:
+            print(f"[HOTSPOT] now '{ssid}'")
+            _announce(f"Hotspot name changed to {ssid}. Please reconnect.")
+            return
+
+        print(f"[HOTSPOT] failed: {(r.stderr or r.stdout).strip()[-200:]} - restoring")
+        back = ["connection", "modify", uuid,
+                "802-11-wireless.ssid", old_ssid, "connection.id", old_ssid]
+        if password and old_psk:
+            back += ["wifi-sec.psk", old_psk]
+        _nm(*back)
+        _nm("connection", "up", uuid)
+        _announce(f"Could not change the hotspot. It is still {old_ssid}.")
+
+
+def request_hotspot_change(ssid, password, session_id):
+    """Validate and start the change in the background. Returns (ok, state)."""
+    active = control_session.get_active_session()
+    if not active or session_id != active["session_id"]:
+        return False, "no_control_session"
+    ssid = (ssid or "").strip()
+    password = password or ""
+    if not 1 <= len(ssid.encode()) <= 32:
+        return False, "ap_ssid must be 1-32 characters"
+    if password and not (8 <= len(password) <= 63 and password.isascii()
+                         and password.isprintable()):
+        return False, "ap_password must be 8-63 characters"
+    if _ap_lock.locked():
+        return True, "busy"
+    threading.Thread(target=_change_hotspot, args=(ssid, password),
+                     daemon=True).start()
+    return True, "changing"
+
+
+@app.route('/hotspot', methods=['POST'])
+def change_hotspot():
+    body = request.get_json(silent=True) or {}
+    ok, state = request_hotspot_change(
+        body.get("ssid") or request.values.get("ap_ssid"),
+        body.get("password") or request.values.get("ap_password"),
+        body.get("session_id") or request.values.get("session_id"))
+    if not ok:
+        code = 423 if state == "no_control_session" else 400
+        return jsonify({"status": "error", "message": state}), code
+    return jsonify({"status": "ok", "hotspot": state,
+                    "message": "The hotspot restarts in 2 s - reconnect to the new name."})
+
+
 @app.route('/settings', methods=['GET'])
 def get_settings():
     """Return the stored settings — and apply any setting passed as a query
@@ -980,9 +1079,20 @@ def get_settings():
         except (TypeError, ValueError):
             print(f"[VOLUME] bad volume parameter {vol!r}")
         apply_volume(vol)
+    hotspot_state = None
+    ap_ssid = request.args.get('ap_ssid')
+    if ap_ssid is not None:
+        ok, hotspot_state = request_hotspot_change(
+            ap_ssid, request.args.get('ap_password'), request.args.get('session_id'))
+        if not ok:
+            code = 423 if hotspot_state == "no_control_session" else 400
+            return jsonify({"status": "error", "message": hotspot_state}), code
+
     out = load_settings()
     if wifi_state:
         out = dict(out, wifi=wifi_state)
+    if hotspot_state:
+        out = dict(out, hotspot=hotspot_state)
     return jsonify(out)
 
 @app.route('/settings', methods=['POST'])
