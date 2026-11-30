@@ -2,8 +2,27 @@ from openai import OpenAI
 from settings import load_settings
 import json, os
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+AI_CONFIG = os.path.join(BASE_DIR, "ai_config.json")
+
+
+def get_api_key() -> str:
+    # The app saves the key via POST /settings/apikey into ai_config.json;
+    # this used to be ignored (key was hardcoded to ""), so ChatGPT never worked.
+    try:
+        with open(AI_CONFIG) as f:
+            key = json.load(f).get("openai_key", "").strip()
+            if key:
+                return key
+    except Exception:
+        pass
+    return os.environ.get("OPENAI_API_KEY", "").strip()
+
+
 def get_client():
-    key = ""   # ← your API key here
+    key = get_api_key()
+    if not key:
+        raise RuntimeError("No OpenAI API key set (save one from the app)")
     return OpenAI(api_key=key)
 
 def ask_gpt(question: str, language: str = "en") -> str:
