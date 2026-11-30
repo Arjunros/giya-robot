@@ -33,3 +33,6 @@ venv/
 .ota_announced
 *.bak
 *.bak-*
+
+# AI plan state (per robot)
+ai_credit.json

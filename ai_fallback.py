@@ -1,31 +1,84 @@
+"""
+ai_fallback.py - ChatGPT answers, limited by the monthly AI plan (ai_credit.py).
+
+The OpenAI key is never in this file (the repo is public). It comes from:
+  1. OPENAI_API_KEY in the environment, or
+  2. ai_config.json {"openai_key": "..."} next to this file
+     (written by the app's /settings/apikey; ignored by git).
+"""
 from openai import OpenAI
 from settings import load_settings
-import json, os
+import json, os, threading, time
 
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-AI_CONFIG = os.path.join(BASE_DIR, "ai_config.json")
+import ai_credit
+
+# One client for the whole run: a fresh one per question also meant a fresh
+# TCP + TLS connection per question. Bounded so a request cannot hang: the
+# SDK default is 600 s with 2 retries. Worst case 9 + ~1 s backoff + 9 s ends
+# before main.GPT_WAIT_SEC (20 s) gives up, and the retry still covers a
+# keep-alive connection the server had already closed.
+GPT_TIMEOUT_S   = 9.0
+GPT_CONNECT_S   = 4.0
+GPT_MAX_RETRIES = 1
+WARM_TIMEOUT_S  = 4.0
+
+_client = None
+_client_lock = threading.Lock()
+
+import json as _json, os as _os
 
 
-def get_api_key() -> str:
-    # The app saves the key via POST /settings/apikey into ai_config.json;
-    # this used to be ignored (key was hardcoded to ""), so ChatGPT never worked.
+def _api_key():
+    k = _os.environ.get("OPENAI_API_KEY", "").strip()
+    if k:
+        return k
     try:
-        with open(AI_CONFIG) as f:
-            key = json.load(f).get("openai_key", "").strip()
-            if key:
-                return key
-    except Exception:
-        pass
-    return os.environ.get("OPENAI_API_KEY", "").strip()
+        with open(_os.path.join(_os.path.dirname(_os.path.abspath(__file__)),
+                               "ai_config.json")) as f:
+            return _json.load(f).get("openai_key", "").strip()
+    except (OSError, ValueError):
+        return ""
 
 
 def get_client():
-    key = get_api_key()
-    if not key:
-        raise RuntimeError("No OpenAI API key set (save one from the app)")
-    return OpenAI(api_key=key)
+    global _client
+    with _client_lock:
+        if _client is None:
+            _client = _new_client()
+        return _client
+
+def _new_client():
+    import httpx
+    key = _api_key()   # OPENAI_API_KEY or ai_config.json (never in git)
+    return OpenAI(api_key=key,
+                  timeout=httpx.Timeout(GPT_TIMEOUT_S, connect=GPT_CONNECT_S),
+                  max_retries=GPT_MAX_RETRIES)
+
+def warm_up():
+    """Open the HTTPS connection in the background while Whisper runs, so
+    the question does not pay for it. A read-only model lookup; any failure
+    is only logged - ask_gpt behaves exactly as without it."""
+    def run():
+        t0 = time.monotonic()
+        try:
+            model = load_settings().get("ai_model", "gpt-5.4-nano")
+            get_client().with_options(timeout=WARM_TIMEOUT_S,
+                                      max_retries=0).models.retrieve(model)
+            print(f"[LAT] gpt_warm {time.monotonic() - t0:.2f}s")
+        except Exception as e:
+            print(f"[LAT] gpt_warm failed after {time.monotonic() - t0:.2f}s: {e}")
+    threading.Thread(target=run, name="gpt-warm", daemon=True).start()
 
 def ask_gpt(question: str, language: str = "en") -> str:
+    t0 = time.monotonic()
+    try:
+        ok, reason = ai_credit.can_use()
+    except Exception as e:                  # a broken plan file must not crash
+        ok, reason = False, "no_plan"
+        print(f"[AI PLAN] status failed: {e}")
+    if not ok:
+        print(f"[AI PLAN] ChatGPT blocked: {reason}")
+        return ai_credit.blocked_message(reason, language)
     try:
         client = get_client()
         s = load_settings()
@@ -38,6 +91,8 @@ def ask_gpt(question: str, language: str = "en") -> str:
 
         print(f"[GPT] Asking {model}: {question}")
 
+        t_req = time.monotonic()
+        print(f"[LAT] gpt_setup {t_req - t0:.2f}s")
         response = client.chat.completions.create(
             model=model,
             messages=[
@@ -47,10 +102,16 @@ def ask_gpt(question: str, language: str = "en") -> str:
             max_completion_tokens=100
         )
 
-        answer = response.choices[0].message.content.strip()
+        print(f"[LAT] gpt_request {time.monotonic() - t_req:.2f}s")
+        try:
+            ai_credit.charge(model, response.usage)
+        except Exception as e:                       # never lose the answer
+            print(f"[AI PLAN] could not record the cost: {e}")
+        answer = (response.choices[0].message.content or "").strip()
         print(f"[GPT] Answer: {answer}")
-        return answer
+        return answer or "Sorry, I don't have an answer for that."
 
     except Exception as e:
+        print(f"[LAT] gpt_failed after {time.monotonic() - t0:.2f}s")
         print(f"[GPT] Error: {e}")
         return "Sorry, I could not connect to the internet to answer that."

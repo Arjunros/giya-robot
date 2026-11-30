@@ -8,6 +8,7 @@ from flask_cors import CORS
 from identity import load_identity
 import control_session
 import os, threading, serial, serial.tools.list_ports, json, time, subprocess
+import ai_credit
 
 # ── Q&A id mapping ─────────────────────────────────────────
 # The new app addresses Q&A entries by id, but qa_store.json is keyed by
@@ -499,6 +500,18 @@ def status():
     response["obstacle_avoidance"] = hardware_enabled
     response.update({k: v for k, v in app_actions.items() if v is not None})
     response["session_expires_in"] = control_session.time_remaining()
+    try:
+        _plan = ai_credit.status()
+        response.update({
+            "ai_plan_active": _plan["active"],
+            "ai_plan_reason": _plan["reason"],
+            "ai_credit_remaining_inr": _plan["remaining_inr"],
+            "ai_credit_remaining_pct": _plan["remaining_pct"],
+            "ai_plan_days_left": _plan["days_left"],
+            "ai_plan_low": _plan["low"],
+        })
+    except Exception as e:
+        print(f"[AI PLAN] status: {e}")
 
     # Factory identity, merged from robot_identity.json. Omitted ENTIRELY when
     # the file is absent — never a placeholder — so the app cannot mistake an
@@ -919,6 +932,11 @@ def _join_internet_wifi(ssid, password):
                 "connection.autoconnect-priority", "50")
             print(f"[WIFI] connected to '{ssid}' ({conn})")
             _announce(f"Connected to {ssid}")
+            try:                            # a recharge may be waiting
+                import ai_sync
+                ai_sync.poke()
+            except Exception as e:
+                print(f"[AI SYNC] {e}")
             return
 
         err = (r.stderr or r.stdout).strip()[-200:]
@@ -1094,6 +1112,49 @@ def get_settings():
     if hotspot_state:
         out = dict(out, hotspot=hotspot_state)
     return jsonify(out)
+
+# ══════════════════════════════════════════════════════════════════════
+# AI PLAN (monthly ChatGPT credit) - see ai_credit.py and ai_sync.py
+#
+# Codes are signed by Hutark's server and checked here with Hutark's public
+# key, so these routes need no control session. Normally nobody calls
+# /ai_plan/recharge: the robot fetches its own codes (ai_sync.py).
+# ══════════════════════════════════════════════════════════════════════
+def _ai_plan_recharged():
+    threading.Thread(target=_announce,
+                     args=("Thank you. My AI plan is recharged.",),
+                     daemon=True).start()
+
+
+@app.route('/ai_plan', methods=['GET'])
+def ai_plan_status():
+    return jsonify(dict(ai_credit.status(), status="ok"))
+
+
+@app.route('/ai_plan/recharge', methods=['POST'])
+def ai_plan_recharge():
+    body = request.get_json(silent=True) or {}
+    code = body.get("code") if isinstance(body, dict) else None
+    code = code if isinstance(code, str) else ""
+    ok, message, st = ai_credit.apply_code(code)
+    if ok:
+        _ai_plan_recharged()
+    if ok or message == "code_already_used":
+        import ai_sync                      # tell the server, in the background
+        ai_sync.report_applied_async(code)
+    return jsonify(dict(st, status="ok" if ok else "error", message=message)), \
+        (200 if ok else 400)
+
+
+@app.route('/ai_plan/sync', methods=['POST'])
+def ai_plan_sync():
+    """Check Hutark's server for paid recharges now (instead of waiting for
+    the next background check). Safe to call any time."""
+    import ai_sync
+    result = ai_sync.sync_now()
+    return jsonify(dict(result, plan=ai_credit.status())), \
+        (200 if result["ok"] else 502)
+
 
 @app.route('/settings', methods=['POST'])
 def update_settings():
@@ -1621,6 +1682,11 @@ def _log_unknown_route(e):
 def start_server():
     threading.Thread(target=_move_keepalive, daemon=True).start()
     threading.Thread(target=_app_link_watcher, daemon=True).start()
+    try:
+        import ai_sync                      # fetch paid AI-plan recharges
+        ai_sync.start(on_recharged=_ai_plan_recharged)
+    except Exception as e:
+        print(f"[AI SYNC] not started: {e}")
     print(f"[MOVE] keepalive {MOVE_KEEPALIVE_SEC}s, "
           f"hold timeout {MOVE_HOLD_TIMEOUT}s")
 
