@@ -62,6 +62,7 @@ import time
 WHISPER_MODEL   = "base.en"     # "tiny" is faster and noticeably worse
 COMPUTE_TYPE    = "int8"        # what fits on a Pi 4
 TRANSCRIBE_WAIT = 30.0          # seconds before giving up on the worker
+HOTWORDS        = "Giya"        # the robot's name, see _serve()
 START_WAIT      = 120.0         # a cold model load can be slow
 
 _proc = None
@@ -100,6 +101,7 @@ def _serve():
         emit({"t": "fatal", "msg": f"model load failed: {e}"})
         return
 
+    use_hotwords = True
     for line in sys.stdin:
         path = line.strip()
         if not path:
@@ -107,13 +109,29 @@ def _serve():
         if path == "__quit__":
             return
         try:
-            segments, _ = model.transcribe(
-                path,
-                language="en",
-                beam_size=1,                       # greedy: ample here
-                vad_filter=True,                   # skip silence
-                condition_on_previous_text=False,  # stops repetition loops
-            )
+            # FAST_SPEECH_V1: beam 5 (was greedy) is noticeably better at an
+            # unusual name, and the clips are now whole utterances, so it is
+            # affordable. HOTWORDS nudges Whisper toward writing "Giya" when
+            # it hears it, without putting the name into silent clips the way
+            # an initial prompt can. Older faster-whisper has no hotwords:
+            # then it is simply left out.
+            kw = dict(language="en", beam_size=5, without_timestamps=True,
+                      vad_filter=True,                   # skip silence
+                      vad_parameters=dict(min_silence_duration_ms=500),
+                      condition_on_previous_text=False)  # no repetition loops
+            segments = None
+            if use_hotwords:
+                try:
+                    segments, _ = model.transcribe(path, hotwords=HOTWORDS, **kw)
+                except TypeError:
+                    use_hotwords = False         # older faster-whisper
+            if segments is None:
+                try:
+                    segments, _ = model.transcribe(path, **kw)
+                except TypeError:                # very old: the v1.1.1 call
+                    segments, _ = model.transcribe(
+                        path, language="en", beam_size=5, vad_filter=True,
+                        condition_on_previous_text=False)
             text = " ".join(s.text for s in segments).lower().strip()
             for ch in ".,!?":
                 text = text.replace(ch, "")

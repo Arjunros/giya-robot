@@ -1,8 +1,11 @@
+import hashlib
 import os
+import select
 import shutil
 import subprocess
 import threading
 import time
+import wave
 
 BASE_DIR    = os.path.dirname(os.path.abspath(__file__))
 RECORD_PATH = "/tmp/recorded.wav"      # what the caller gets: 16k mono
@@ -315,9 +318,252 @@ def record_audio(duration=3):
     return _record(duration)
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# FAST_SPEECH_V1 - LISTENING THAT FOLLOWS THE SPEAKER (ported from Lisa)
+#
+# The old loop recorded fixed 3 s clips. "Giya" said across the edge of two
+# clips was cut in half and never matched, and while Whisper worked on one
+# clip nothing was recorded. Now:
+#
+#   record_utterance()  waits for someone to start talking and records until
+#                       they pause: the whole sentence, name included, in one
+#                       clip. Silence produces no clip and costs no Whisper.
+#   record_question()   the question after "Yes?" stops when the speaker
+#                       stops (was always 5 s).
+#
+# Only the wireless lav streams (16-bit mono, what the detector reads). The
+# INMP441 needs a format conversion first and keeps the old fixed clips.
+# settings.json "listen_mode": "fixed" brings the old clips back for every
+# mic, read on each listen, no restart.
+#
+# Speech = 30 ms frame energy >= max(-50 dBFS, noise floor + 12 dB). The
+# floor is the 20th percentile of frame levels and freezes once speech is
+# confirmed, so a long sentence cannot raise it and cut itself off.
+# arecord never outlives a call: a leftover one would hold the lav and the
+# next recording would fall back to the INMP441. _stop_arecord() runs on
+# every path.
+# ═══════════════════════════════════════════════════════════════════════
+def listen_mode():
+    try:
+        from settings import load_settings
+        return str(load_settings().get("listen_mode", "vad")).lower()
+    except Exception:
+        return "vad"
+
+
+WAKE_VAD_MIN_S     = 0.5    # an utterance is at least this long
+WAKE_VAD_SILENCE_S = 0.8    # a pause this long ends it
+WAKE_VAD_IDLE_S    = 8.0    # nobody spoke for this long: restart the recorder
+WAKE_VAD_MAX_S     = 18.0   # idle wait + the longest utterance
+Q_VAD_MIN_S, Q_VAD_SILENCE_S, Q_VAD_NO_SPEECH_S, Q_VAD_MAX_S = 1.5, 0.9, 5.0, 10.0
+
+VAD_RATE         = 48000
+VAD_FRAME_MS     = 30
+VAD_STALL_S      = 2.0     # no bytes at all from arecord (silence is bytes)
+VAD_DEADLINE_S   = 2.0     # wall clock past max_s -> give up
+VAD_ONSET_FRAMES = 3       # consecutive loud frames that confirm speech
+VAD_ABS_FLOOR_DB = -50.0
+VAD_MARGIN_DB    = 12.0
+VAD_FLOOR_PCT    = 20
+VAD_FLOOR_SKIP_S = 0.15    # skip the tail of "Yes?" when learning the floor
+
+
+class _Endpointer:
+    """Decides where an utterance ends. Fed raw S16_LE mono bytes; keeps all,
+    so the start of a sentence is never clipped."""
+
+    def __init__(self, min_s, silence_s, no_speech_s, max_s, rate=VAD_RATE):
+        import numpy
+        self.np = numpy
+        self.min_s, self.silence_s = min_s, silence_s
+        self.no_speech_s, self.max_s = no_speech_s, max_s
+        self.rate = rate
+        self.frame_s = VAD_FRAME_MS / 1000
+        self.frame_bytes = rate * VAD_FRAME_MS // 1000 * 2
+        self.skip = round(VAD_FLOOR_SKIP_S / self.frame_s)
+        self.audio = bytearray()
+        self.pos = 0
+        self.frames = 0
+        self.levels = []
+        self.floor = None
+        self.threshold = VAD_ABS_FLOOR_DB
+        self.run = 0
+        self.speech = False
+        self.speech_end = None
+        self.reason = None
+
+    @property
+    def seconds(self):
+        return len(self.audio) // 2 / self.rate
+
+    def feed(self, chunk):
+        """Add bytes; True once a stop reason is decided."""
+        self.audio += chunk
+        while (self.reason is None
+               and len(self.audio) - self.pos >= self.frame_bytes):
+            frame = self.audio[self.pos:self.pos + self.frame_bytes]
+            self.pos += self.frame_bytes
+            self._frame(bytes(frame))
+        return self.reason is not None
+
+    def _level(self, frame):
+        np = self.np
+        x = np.frombuffer(frame, dtype='<i2').astype(np.float64)
+        rms = float(np.sqrt(np.mean(x * x))) / 32768.0
+        return 20.0 * float(np.log10(max(rms, 1e-10)))
+
+    def _frame(self, frame):
+        db = self._level(frame)
+        index = self.frames
+        self.frames += 1
+        t = self.frames * self.frame_s
+
+        if not self.speech and index >= self.skip:
+            self.levels.append(db)
+            self.floor = float(self.np.percentile(self.levels, VAD_FLOOR_PCT))
+            self.threshold = max(VAD_ABS_FLOOR_DB, self.floor + VAD_MARGIN_DB)
+
+        if db >= self.threshold:
+            self.run += 1
+            self.speech_end = t
+            if self.run >= VAD_ONSET_FRAMES:
+                self.speech = True
+        else:
+            self.run = 0
+
+        if (self.speech and t >= self.min_s
+                and t - self.speech_end >= self.silence_s):
+            self.reason = "silence"
+        elif t >= self.max_s:
+            self.reason = "max"
+        elif not self.speech and t >= self.no_speech_s and self.run == 0:
+            self.reason = "no_speech"      # a word just starting is not cut
+
+
+def _read_until_endpoint(proc, ep):
+    """'done', 'stall', 'eof' or 'deadline'. max_s counts audio received; the
+    real-time deadline guarantees a return from a device that trickles."""
+    fd = proc.stdout.fileno()
+    deadline = time.monotonic() + ep.max_s + VAD_DEADLINE_S
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return "deadline"
+        ready, _, _ = select.select([fd], [], [], min(VAD_STALL_S, left))
+        if not ready:
+            return "deadline" if time.monotonic() >= deadline else "stall"
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return "eof"
+        if ep.feed(chunk):
+            return "done"
+
+
+def _stop_arecord(proc):
+    """Terminate, kill if needed, and reap. Returns its stderr (bytes)."""
+    if proc is None:
+        return b""
+    err = b""
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+        if proc.stdout:
+            proc.stdout.close()
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+    except Exception as e:
+        print(f"[MIC] arecord cleanup: {e}")
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+    try:
+        if proc.stderr:
+            if proc.returncode is not None:
+                err = proc.stderr.read() or b""
+            proc.stderr.close()
+    except Exception:
+        pass
+    return err
+
+
+def _record_until_silence(min_s, silence_s, no_speech_s, max_s,
+                          kind="question", skip_silent=False):
+    """Stream the lav and stop at a pause. RECORD_PATH, or None (nobody
+    spoke with skip_silent, or the mic failed)."""
+    mic_dev, pref = _pick_mic()
+    if not mic_dev:
+        time.sleep(2)
+        _pick_mic(refresh=True)
+        return None
+    rec_cmd = ['arecord', '-D', mic_dev] + pref["args"] + ['-t', 'raw']
+    if not skip_silent:
+        print(f"[MIC] Recording {kind} (until pause) from {pref['label']} ({mic_dev})...")
+    ep = proc = None
+    outcome = "error"
+    t_rec = time.monotonic()
+    try:
+        ep = _Endpointer(min_s, silence_s, no_speech_s, max_s)
+        proc = subprocess.Popen(rec_cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, bufsize=0)
+        outcome = _read_until_endpoint(proc, ep)
+    except Exception as e:
+        print(f"[MIC] Exception: {e}")
+    finally:
+        err = _stop_arecord(proc)
+        if ep is not None and not (skip_silent and ep.reason == "no_speech"):
+            end = f"{ep.speech_end:.2f}s" if ep.speech else "n/a"
+            floor = f"{ep.floor:.1f}dB" if ep.floor is not None else "n/a"
+            print(f"[LAT] capture {kind} {time.monotonic() - t_rec:.2f}s audio "
+                  f"{ep.seconds:.2f}s stop {ep.reason or outcome} speech_end {end} "
+                  f"floor {floor} threshold {ep.threshold:.1f}dB")
+    if outcome in ("stall", "deadline", "eof"):
+        print(f"[MIC] recording failed ({outcome}) "
+              f"{err.decode(errors='replace').strip()[-160:]} - re-detecting")
+        _pick_mic(refresh=True)
+        time.sleep(1)
+        return None
+    if outcome != "done" or (skip_silent and ep.reason == "no_speech"):
+        return None
+    try:
+        with open(RECORD_PATH, 'wb') as f, wave.open(f, 'wb') as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(VAD_RATE)
+            w.writeframes(bytes(ep.audio[:len(ep.audio) // 2 * 2]))
+    except Exception as e:
+        print(f"[MIC] Exception: {e}")
+        return None
+    return RECORD_PATH
+
+
+def _vad_usable():
+    if listen_mode() == "fixed":
+        return False
+    _, pref = _pick_mic()
+    return bool(pref) and not pref["convert"]     # lav yes, INMP441 no
+
+
+def record_utterance():
+    """Wait for speech and record until a pause (lav). Old 3 s clip
+    otherwise. None = nobody spoke, or no mic."""
+    if not _vad_usable():
+        return record_audio(duration=3)
+    return _record_until_silence(WAKE_VAD_MIN_S, WAKE_VAD_SILENCE_S,
+                                 WAKE_VAD_IDLE_S, WAKE_VAD_MAX_S,
+                                 kind="wake", skip_silent=True)
+
+
 def record_question():
-    # 5 seconds for the question after the wake word
-    return _record(5)
+    """The question after "Yes?": until the speaker stops (lav), else 5 s."""
+    if not _vad_usable():
+        return _record(5)
+    return _record_until_silence(Q_VAD_MIN_S, Q_VAD_SILENCE_S,
+                                 Q_VAD_NO_SPEECH_S, Q_VAD_MAX_S)
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -430,10 +676,155 @@ def spoke_since(t):
     return _speak_lock.locked() or _last_spoke > t
 
 
+# ═══════════════════════════════════════════════════════════════════════
+# FAST_SPEECH_V1 - FASTER VOICE (ported from Ben)
+#
+# The piper CLI reloads the 63 MB voice for every sentence: about 1-2 s of
+# silence before each word Giya says. Now the voice is loaded once and kept:
+#   - fixed phrases ("Yes?", "Let me think about that." ...) are made at
+#     start-up and play at once;
+#   - a ChatGPT answer is turned into audio while it is still being waited
+#     for (prepare_speech), so it plays the moment it is ready.
+# Any failure (piper Python package missing, a bad voice) falls back to the
+# old CLI path below, so Giya never goes silent because of this.
+# ═══════════════════════════════════════════════════════════════════════
+PIPER_PERSISTENT = True
+TTS_CACHE_DIR = "/tmp/giya_tts"
+TTS_WAV = os.path.join(TTS_CACHE_DIR, "say.wav")
+_piper_lock = threading.Lock()
+_cache_lock = threading.Lock()
+_piper = {"model": None, "voice": None, "failed_at": None}
+_fixed_phrases = set()
+_ready_wav = {}          # (model, text) -> wav path, fixed phrases
+_prepared_wav = {}       # (model, text) -> wav path, used once
+
+
+def _load_voice(model):
+    with _piper_lock:
+        if _piper["model"] == model:
+            return _piper["voice"]
+        failed = _piper["failed_at"]
+        if not PIPER_PERSISTENT or not model or not os.path.isfile(model) or \
+                (failed is not None and time.monotonic() - failed < 300):
+            return None
+        t0 = time.monotonic()
+        try:
+            from piper import PiperVoice
+            v = PiperVoice.load(model)
+        except Exception as e:
+            _piper["failed_at"] = time.monotonic()
+            print(f"[TTS] persistent voice not available ({e}) - using piper CLI")
+            return None
+        _piper.update(model=model, voice=v)
+        print(f"[LAT] tts_load {time.monotonic() - t0:.2f}s {os.path.basename(model)}")
+        return v
+
+
+def _synth_wav(model, text, path):
+    """Persistent voice -> wav file at path. True on success."""
+    v = _load_voice(model)
+    if v is None:
+        return False
+    t0 = time.monotonic()
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    try:
+        with _piper_lock:
+            try:                                   # piper-tts >= 1.3
+                chunks = [c.audio_int16_bytes for c in v.synthesize(text)]
+                rate = v.config.sample_rate
+                with wave.open(tmp, "wb") as w:
+                    w.setnchannels(1)
+                    w.setsampwidth(2)
+                    w.setframerate(rate)
+                    w.writeframes(b"".join(chunks))
+            except (TypeError, AttributeError):      # older piper writes a wav
+                with wave.open(tmp, "wb") as w:
+                    v.synthesize(text, w)
+        os.replace(tmp, path)
+        print(f"[LAT] tts_synth {time.monotonic() - t0:.2f}s chars {len(text)}")
+        return True
+    except Exception as e:
+        print(f"[TTS] persistent synthesis failed ({e}) - using piper CLI")
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def _wav_name(model, text, kind):
+    h = hashlib.sha1(f"{model}|{text}".encode()).hexdigest()[:16]
+    return os.path.join(TTS_CACHE_DIR, f"{kind}-{h}.wav")
+
+
+def _fast_wav(model, text):
+    """A ready wav for text (cached phrase, prepared answer, or made now with
+    the persistent voice), or None to use the old CLI path."""
+    key = (model, text)
+    with _cache_lock:
+        path = _ready_wav.get(key) or _prepared_wav.pop(key, None)
+    if path and os.path.exists(path):
+        return path
+    if text in _fixed_phrases:
+        path = _wav_name(model, text, "phrase")
+        if _synth_wav(model, text, path):
+            with _cache_lock:
+                _ready_wav[key] = path
+            return path
+        return None
+    return TTS_WAV if _synth_wav(model, text, TTS_WAV) else None
+
+
+def warm_tts(phrases=()):
+    """Load the voice and make the fixed phrases now (start-up thread)."""
+    _fixed_phrases.update(p for p in phrases if p and str(p).strip())
+    model = _voice_model()
+    for text in sorted(_fixed_phrases):
+        _fast_wav(model, text)
+    print(f"[TTS] {len(_ready_wav)} phrases ready "
+          f"({'persistent voice' if _piper['voice'] else 'piper CLI'})")
+
+
+def prepare_speech(text):
+    """Make text's audio now (never plays), so speak(text) starts at once."""
+    if not text or not str(text).strip():
+        return False
+    model = _voice_model()
+    path = _wav_name(model, text, "prep")
+    if _synth_wav(model, text, path):
+        with _cache_lock:
+            _prepared_wav.clear()
+            _prepared_wav[(model, text)] = path
+        return True
+    return False
+
+
 def _speak(text: str):
     model = _voice_model()
     if not model:
         return
+
+    fast = _fast_wav(model, text)
+    if fast:
+        spk = get_speaker_device()
+        try:
+            a = subprocess.run(['aplay', '-q', '-D', spk, fast],
+                               capture_output=True, timeout=60)
+            if a.returncode == 0:
+                return
+            print(f"[TTS] aplay error: "
+                  f"{a.stderr.decode(errors='replace').strip()[-200:]}")
+            get_speaker_device(refresh=True)
+        except subprocess.TimeoutExpired:
+            print("[TTS] timed out")
+            return
+        except Exception as e:
+            print(f"[TTS] Error: {e} - trying the piper CLI")
+    _speak_cli(text, model)
+
+
+def _speak_cli(text, model):
 
     raw_path = '/tmp/tts_raw.pcm'
     wav_path = '/tmp/tts_out.wav'

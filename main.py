@@ -2,7 +2,8 @@ import time, os, threading, struct, subprocess, re, difflib
 from server import start_server, send_to_esp32
 import server
 from settings import load_settings
-from audio_utils import record_audio, speak, spoke_since
+from audio_utils import (record_audio, speak, spoke_since, record_utterance,
+                         record_question, warm_tts, prepare_speech)
 from qa_store import find_answer, save_qa
 from face_utils import scan_face_from_camera
 
@@ -140,6 +141,22 @@ def is_wake_word(text: str) -> bool:
     return len(words) == 1 and words[0] in WAKE_WORDS_ALONE
 
 
+# FAST_SPEECH_V1 - one breath: "Giya, what time is it?" -> the question part.
+def question_in(text: str) -> str:
+    """The words around the name, if they make a question (3+ words);
+    otherwise "" (the name alone, "hey Giya", "Giya please" ...)."""
+    t = (text or "").lower().strip()
+    m = _WAKE_RE.search(t)
+    if m:
+        rest = t[:m.start()] + " " + t[m.end():]
+    else:
+        rest = " ".join(w for w in t.split()
+                        if not _NAME_SHAPE.match(re.sub(r"[^a-z]", "", w)))
+    words = [w for w in rest.split()
+             if w not in ("hey", "hi", "hello", "ok", "okay", "please", "dear")]
+    return " ".join(words) if len(words) >= 3 else ""
+
+
 def log_near_miss(text: str):
     """Print words that SOUND close to Giya but did not wake her.
 
@@ -233,19 +250,58 @@ def transcribe(wav_path: str) -> str:
 
 
 # ── Q&A mode ───────────────────────────────────────────────
-def qa_mode():
+# FAST_SPEECH_V1: the ChatGPT request starts at once in the background and
+# its answer is turned into audio while it is waited for. "Let me think about
+# that." is only said when the answer takes longer than FILLER_AFTER_S.
+FILLER_AFTER_S    = 1.2
+ANSWER_WAIT_S     = 20
+FILLER            = "Let me think about that."
+NO_QUESTION_REPLY = "I did not catch that."
+NO_INTERNET_REPLY = "Sorry, I could not connect to the internet to answer that."
+FIXED_PHRASES = ("Yes?", FILLER, NO_QUESTION_REPLY, NO_INTERNET_REPLY,
+                 "Please look at the camera",
+                 "Hello, I am Giya, your robot assistant.")
+
+
+def _ask_in_background(ask_gpt, question):
+    result, cancel = {}, threading.Event()
+
+    def run():
+        try:
+            result["answer"] = ask_gpt(question, language="en")
+        except Exception as e:
+            print(f"[GPT] worker error: {e}")
+            return
+        if not cancel.is_set():
+            try:
+                prepare_speech(result["answer"])
+            except Exception as e:
+                print(f"[TTS] prepare error: {e}")
+
+    t = threading.Thread(target=run, name="gpt-request", daemon=True)
+    t.start()
+    return t, result, cancel
+
+
+def qa_mode(question=None):
+    """question given = asked in the same breath as the name: no "Yes?"."""
     from ai_fallback import ask_gpt
-    print("[MODE] Q&A mode activated")
-    set_eye("wake")
-    speak("Yes?")
-    set_eye("listening")
-    wav_q = record_audio(duration=5)
-    question = transcribe(wav_q)
+    t0 = time.monotonic()
+    print("[MODE] Q&A mode activated" + (" (one breath)" if question else ""))
+    if not question:
+        set_eye("wake")
+        speak("Yes?")
+        set_eye("listening")
+        wav_q = record_question()
+        question = transcribe(wav_q)
     print(f"[QUESTION] {question!r}")
     if not question or is_noise(question):
         set_eye("speaking")
-        speak("I did not catch that.")
+        speak(NO_QUESTION_REPLY)
         set_eye("idle")
+        return
+    if "who am i" in question:
+        face_mode()
         return
     answer = find_answer(question)
     if answer:
@@ -255,10 +311,16 @@ def qa_mode():
     else:
         print("[QA] Not found locally - asking GPT...")
         set_eye("thinking")
-        speak("Let me think about that.")
-        answer = ask_gpt(question, language="en")
+        t, result, cancel = _ask_in_background(ask_gpt, question)
+        t.join(FILLER_AFTER_S)            # a quick answer needs no filler
+        if t.is_alive():
+            speak(FILLER)
+            t.join(ANSWER_WAIT_S)
+        cancel.set()                      # a late answer is not voiced
+        answer = result.get("answer") or NO_INTERNET_REPLY
         set_eye("speaking")
         speak(answer)
+    print(f"[LAT] qa total {time.monotonic() - t0:.2f}s")
     set_eye("idle")
 
 
@@ -590,7 +652,7 @@ def listening_loop():
             break
 
         rec_started = time.monotonic()
-        wav = record_audio(duration=3)
+        wav = record_utterance()      # FAST_SPEECH_V1: whole utterance
 
         if shutdown_in_progress:
             print("[MAIN] Shutdown in progress - skipping transcribe")
@@ -599,9 +661,8 @@ def listening_loop():
             break
 
         if wav is None:
-            # No mic available. Back off rather than spinning on it — without
-            # this, a missing mic produces hundreds of log lines a second.
-            time.sleep(2)
+            # Nobody spoke, or no mic (the recorder already backs off then).
+            time.sleep(0.05)
             continue
 
         text = transcribe(wav)
@@ -633,7 +694,7 @@ def listening_loop():
 
         if is_wake_word(text):
             print(f"[MAIN] Wake word detected in: {text!r}")
-            qa_mode()
+            qa_mode(question_in(text) or None)
         elif is_noise(text):
             time.sleep(0.1)
             continue
@@ -670,6 +731,15 @@ if __name__ == "__main__":
         print("[EYES] Started")
     except Exception as e:
         print(f"[EYES] Not started: {e}")
+
+    # FAST_SPEECH_V1: load the voice and make the fixed phrases now, and
+    # import the OpenAI client before the first question rather than on it.
+    threading.Thread(target=warm_tts, args=(FIXED_PHRASES,),
+                     name="tts-warm", daemon=True).start()
+    try:
+        import ai_fallback
+    except Exception as e:
+        print(f"[GPT] import failed: {e}")
 
     try:
         listening_loop()
