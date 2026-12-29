@@ -3,7 +3,9 @@ from server import start_server, send_to_esp32
 import server
 from settings import load_settings
 from audio_utils import (record_audio, speak, spoke_since, record_utterance,
-                         record_question, warm_tts, prepare_speech)
+                         record_question, warm_tts, prepare_speech,
+                         speech_stopped_since)
+import audio_utils
 from qa_store import find_answer, save_qa
 from face_utils import scan_face_from_camera
 
@@ -125,11 +127,51 @@ def _extra_wake_words():
         return set()
 
 
+# ── Custom robot name (v1.4.0, as Lisa - sir) ──────────────
+# The app saves the name the user typed (settings.json "robot_name"); it is
+# used until it is changed, no restart. The robot then also wakes for that
+# name and "hey <name>"; the Giya words above keep working. Names under 3
+# letters are not used as a wake word ("Hi", "Ok" would wake her all the time).
+CUSTOM_NAME_MIN_LETTERS = 3
+
+# Wake check on long room talk (TV, people): the recording hit its 3 s speech
+# limit. Only the first WAKE_CHECK_S (0.5 s pre-roll + ~2 s of speech) is
+# checked for the name, so Whisper is not busy (and Giya deaf) for seconds.
+WAKE_CHECK_S = 2.5
+
+
+def robot_name() -> str:
+    """The name as the user typed it, or FACTORY_ROBOT_NAME."""
+    try:
+        name = str(load_settings().get("robot_name", "")).strip()
+    except Exception:
+        name = ""
+    return name[:30] or FACTORY_ROBOT_NAME
+
+
+def _name_re():
+    """Regex for the custom name as whole words, or None."""
+    words = re.findall(r"[a-z0-9']+", robot_name().lower())
+    if not words or len("".join(words)) < CUSTOM_NAME_MIN_LETTERS:
+        return None
+    return re.compile(r"\b(?:(?:hey|hi|ok|okay) )?"
+                      + r" ".join(re.escape(w) for w in words) + r"\b")
+
+
+def _name_hint() -> str:
+    """"Giya" plus the name from the app, for Whisper's hotwords."""
+    name = robot_name()
+    return "Giya" if name.lower() == "giya" else f"Giya, {name}"
+
+
 def is_wake_word(text: str) -> bool:
     t = (text or "").lower().strip()
     if not t:
         return False
     if _WAKE_RE.search(t):
+        return True
+    name_re = _name_re()
+    if name_re and name_re.search(" ".join(re.findall(r"[a-z0-9']+", t))):
         return True
     words = re.findall(r"[a-z]+", t)
     if any(_NAME_SHAPE.match(w) for w in words):
@@ -146,8 +188,13 @@ def question_in(text: str) -> str:
     """The words around the name, if they make a question (3+ words);
     otherwise "" (the name alone, "hey Giya", "Giya please" ...)."""
     t = (text or "").lower().strip()
+    name_re = _name_re()
+    named = name_re.search(" ".join(re.findall(r"[a-z0-9']+", t))) if name_re else None
     m = _WAKE_RE.search(t)
-    if m:
+    if named and not m:
+        t = " ".join(re.findall(r"[a-z0-9']+", t))
+        rest = t[:named.start()] + " " + t[named.end():]
+    elif m:
         rest = t[:m.start()] + " " + t[m.end():]
     else:
         rest = " ".join(w for w in t.split()
@@ -238,7 +285,8 @@ def set_eye(state):
 # warm but one crash kills the service. A persistent worker does both.
 
 
-def transcribe(wav_path: str) -> str:
+def transcribe(wav_path: str, max_s=None) -> str:
+    """max_s: only the first max_s seconds (long room talk, v1.4.0)."""
     if not wav_path or not os.path.exists(wav_path):
         return ""
     if shutdown_in_progress:
@@ -246,7 +294,11 @@ def transcribe(wav_path: str) -> str:
         except: pass
         return ""
     from whisper_worker import transcribe as _t
-    return _t(wav_path)
+    t0 = time.monotonic()
+    text = _t(wav_path, hotwords=_name_hint(), max_s=max_s)
+    print(f"[LAT] stt {time.monotonic() - t0:.2f}s"
+          + (f" (first {max_s}s only)" if max_s else ""))
+    return text
 
 
 # ── Q&A mode ───────────────────────────────────────────────
@@ -287,10 +339,21 @@ def qa_mode(question=None):
     """question given = asked in the same breath as the name: no "Yes?"."""
     from ai_fallback import ask_gpt
     t0 = time.monotonic()
+
+    # App stop button (/estop) during this turn: stop talking, say nothing more.
+    def stopped():
+        if speech_stopped_since(t0):
+            print("[QA] stopped from the app - rest of the answer skipped")
+            set_eye("idle")
+            return True
+        return False
+
     print("[MODE] Q&A mode activated" + (" (one breath)" if question else ""))
     if not question:
         set_eye("wake")
         speak("Yes?")
+        if stopped():
+            return
         set_eye("listening")
         wav_q = record_question()
         question = transcribe(wav_q)
@@ -303,6 +366,23 @@ def qa_mode(question=None):
     if "who am i" in question:
         face_mode()
         return
+    if stopped():
+        return
+    # v1.4.0: her own version, battery, temperature, the time and date -
+    # answered at once from her own data, never guessed by ChatGPT.
+    try:
+        import robot_facts
+        own = robot_facts.answer(question)
+    except Exception as e:
+        print(f"[FACTS] {e}")
+        own = None
+    if own:
+        print(f"[QA] answered from Giya's own data: {own!r}")
+        set_eye("speaking")
+        speak(own)
+        print(f"[LAT] qa total {time.monotonic() - t0:.2f}s")
+        set_eye("idle")
+        return
     answer = find_answer(question)
     if answer:
         print("[QA] Found in local store")
@@ -313,10 +393,13 @@ def qa_mode(question=None):
         set_eye("thinking")
         t, result, cancel = _ask_in_background(ask_gpt, question)
         t.join(FILLER_AFTER_S)            # a quick answer needs no filler
-        if t.is_alive():
+        if t.is_alive() and not stopped():
             speak(FILLER)
-            t.join(ANSWER_WAIT_S)
+            if not speech_stopped_since(t0):
+                t.join(ANSWER_WAIT_S)
         cancel.set()                      # a late answer is not voiced
+        if stopped():
+            return
         answer = result.get("answer") or NO_INTERNET_REPLY
         set_eye("speaking")
         speak(answer)
@@ -635,7 +718,7 @@ def listening_loop():
 
     print("[MAIN] Giya ready. Listening for wake word...")
     set_eye("speaking")
-    speak("Hello, I am Giya, your robot assistant.")
+    speak(f"Hello, I am {robot_name()}, your robot assistant.")
     # Say so once if an over-the-air update was just installed (ota_announce.py).
     try:
         from ota_announce import say_if_updated
@@ -665,7 +748,9 @@ def listening_loop():
             time.sleep(0.05)
             continue
 
-        text = transcribe(wav)
+        # Hit the 3 s speech limit = long room talk: check only its start.
+        long_talk = audio_utils.last_capture.get("reason") == "max"
+        text = transcribe(wav, WAKE_CHECK_S if long_talk else None)
 
         if shutdown_in_progress:
             break
@@ -694,7 +779,12 @@ def listening_loop():
 
         if is_wake_word(text):
             print(f"[MAIN] Wake word detected in: {text!r}")
-            qa_mode(question_in(text) or None)
+            # Cut by the 3 s wake limit: the question after "Giya" may be
+            # half a sentence - say "Yes?" and listen to it whole instead.
+            if long_talk:
+                qa_mode(None)
+            else:
+                qa_mode(question_in(text) or None)
         elif is_noise(text):
             time.sleep(0.1)
             continue

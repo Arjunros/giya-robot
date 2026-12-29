@@ -347,10 +347,11 @@ def esp32_reader():
                     if line.startswith("PERSON_DETECTED:"):
                         dist = line.split(":")[1]
                         print(f"[ESP32] Person at {dist}cm")
-                        if hardware_enabled:
+                        # v1.4.0: the AUD switch decides the welcome, not OA
+                        if globals().get("aud_enabled", True):
                             threading.Thread(target=speak_welcome, daemon=True).start()
                         else:
-                            print("[HARDWARE] Disabled skipping welcome")
+                            print("[AUD] welcome speech is off")
                     elif line.startswith("OBSTACLE:"):
                         print(f"[ESP32] Obstacle detected")
                         if hardware_enabled:
@@ -358,9 +359,9 @@ def esp32_reader():
                                 from eyes import set_state
                                 set_state("obstacle")
                             except: pass
-                            threading.Thread(target=speak_welcome, daemon=True).start()
-                        else:
-                            print("[HARDWARE] Disabled ignoring obstacle")
+                    elif line.endswith("ready.") or line.endswith("ready"):
+                        # the ESP32 (re)started with its defaults: send ours
+                        threading.Timer(1.0, send_ranges).start()
                     elif line.startswith("CLEAR:"):
                         print(f"[ESP32] Clear")
                         try:
@@ -584,6 +585,9 @@ def status():
     active = control_session.get_active_session()
     response["controller_active"] = active is not None
     response["obstacle_avoidance"] = hardware_enabled
+    response["aud"] = aud_enabled
+    response["obstacle_range"] = obstacle_range_cm
+    response["speech_range"] = speech_range_cm
     response.update({k: v for k, v in app_actions.items() if v is not None})
     response["session_expires_in"] = control_session.time_remaining()
     try:
@@ -1377,6 +1381,125 @@ def set_obstacle_avoidance(enabled, source="app"):
     return hardware_enabled
 
 
+# ── AUD (welcome speech) + ranges from the app (v1.4.0, as Lisa) ────
+# Two switches, as on Lisa:
+#   OA  (/hardware, /obstacle_avoidance)  stop before something in front
+#   AUD (/aud?value=on|off)               say the welcome speech when a person
+#                                         comes close  - each works on its own
+# and two sliders:
+#   /obstacle_range?value=<cm>   stop when closer than this  (firmware OBST:)
+#   /speech_range?value=<cm>     greet when closer than this (firmware DETECT:)
+# Saved in settings.json and sent to the ESP32 at start-up and whenever it
+# resets (firmware v2; older firmware ignores them).
+RANGE_MIN_CM, RANGE_MAX_CM = 10, 300
+
+
+def _load_pref(key, default):
+    try:
+        return load_settings().get(key, default)
+    except Exception:
+        return default
+
+
+def _clamp_cm(v, default):
+    try:
+        return max(RANGE_MIN_CM, min(RANGE_MAX_CM, int(float(v))))
+    except (TypeError, ValueError):
+        return default
+
+
+aud_enabled = bool(_load_pref("aud_enabled", True))
+obstacle_range_cm = _clamp_cm(_load_pref("obstacle_range_cm", 50), 50)
+speech_range_cm = _clamp_cm(_load_pref("speech_range_cm", 150), 150)
+_pref_timer = None
+
+
+def send_ranges():
+    send_to_esp32(f"OBST:{obstacle_range_cm}")
+    send_to_esp32(f"DETECT:{speech_range_cm}")
+    send_to_esp32(f"AUD:{'ON' if aud_enabled else 'OFF'}")
+
+
+threading.Timer(3.5, send_ranges).start()
+
+
+def _save_prefs_soon():
+    """A dragged slider sends many values: save 1 s after the last one."""
+    global _pref_timer
+    if _pref_timer:
+        _pref_timer.cancel()
+
+    def save():
+        try:
+            save_settings({"aud_enabled": aud_enabled,
+                           "obstacle_range_cm": obstacle_range_cm,
+                           "speech_range_cm": speech_range_cm})
+        except Exception as e:
+            print(f"[RANGE] could not save: {e}")
+    _pref_timer = threading.Timer(1.0, save)
+    _pref_timer.daemon = True
+    _pref_timer.start()
+
+
+@app.route('/aud', methods=['GET'])
+@app.route('/audience', methods=['GET'])
+@require_control_session
+def handle_aud():
+    global aud_enabled
+    v = (request.args.get('value') or request.args.get('state') or '').strip().lower()
+    if v in ('on', 'up', '1', 'true', 'yes'):
+        aud_enabled = True
+    elif v in ('off', 'down', '0', 'false', 'no'):
+        aud_enabled = False
+    else:                                   # no value: toggle
+        aud_enabled = not aud_enabled
+    send_to_esp32(f"AUD:{'ON' if aud_enabled else 'OFF'}")
+    _save_prefs_soon()
+    print(f"[AUD] welcome speech when a person comes: {'ON' if aud_enabled else 'OFF'}")
+    return jsonify({"status": "ok", "command": "aud",
+                    "value": "on" if aud_enabled else "off", "aud": aud_enabled}), 200
+
+
+def _range_request(kind):
+    global obstacle_range_cm, speech_range_cm
+    raw = (request.args.get('value') or request.args.get('cm')
+           or request.args.get('range') or '').strip()
+    try:
+        cm = max(RANGE_MIN_CM, min(RANGE_MAX_CM, int(round(float(raw)))))
+    except ValueError:
+        return jsonify({"status": "error",
+                        "message": f"value must be cm ({RANGE_MIN_CM}-{RANGE_MAX_CM})"}), 400
+    if kind == "obstacle":
+        obstacle_range_cm = cm
+        send_to_esp32(f"OBST:{cm}")
+    else:
+        speech_range_cm = cm
+        send_to_esp32(f"DETECT:{cm}")
+    _save_prefs_soon()
+    print(f"[RANGE] {kind} {cm} cm")
+    return jsonify({"status": "ok", f"{kind}_range": cm,
+                    "obstacle_range": obstacle_range_cm,
+                    "speech_range": speech_range_cm}), 200
+
+
+@app.route('/obstacle_range', methods=['GET'])
+@require_control_session
+def handle_obstacle_range():
+    return _range_request("obstacle")
+
+
+@app.route('/speech_range', methods=['GET'])
+@app.route('/speech_distance', methods=['GET'])
+@app.route('/greeting_range', methods=['GET'])
+@app.route('/greet_range', methods=['GET'])
+@app.route('/detect_range', methods=['GET'])
+@app.route('/person_range', methods=['GET'])
+@app.route('/aud_range', methods=['GET'])
+@require_control_session
+def handle_speech_range():
+    return _range_request("speech")
+
+
 @app.route('/hardware', methods=['GET'])
 @app.route('/obstacle_avoidance', methods=['GET'])
 @require_control_session
@@ -1648,6 +1771,25 @@ def handle_loop_stop():
     loop_running = False
     send_to_esp32("LOOP:STOP")
     return "OK", 200
+
+# ── Stop button (v1.4.0, as Lisa): wheels, pose loop AND talking ────
+@app.route('/estop', methods=['GET'])
+@app.route('/stop_speaking', methods=['GET'])
+@require_control_session
+def handle_estop():
+    global loop_running
+    print(f"[STOP] {request.path} from the app")
+    loop_running = False
+    send_to_esp32("MOVE:stop")
+    stopped = False
+    try:
+        from audio_utils import stop_speaking
+        stopped = stop_speaking("app-estop")
+    except Exception as e:
+        print(f"[STOP] could not stop speech: {e}")
+    return jsonify({"status": "ok", "message": "emergency_stop", "base": "stopped",
+                    "speech_stopped": stopped}), 200
+
 
 @app.route('/loop_undo', methods=['GET'])
 @require_control_session

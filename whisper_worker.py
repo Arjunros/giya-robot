@@ -63,6 +63,8 @@ WHISPER_MODEL   = "base.en"     # "tiny" is faster and noticeably worse
 COMPUTE_TYPE    = "int8"        # what fits on a Pi 4
 TRANSCRIBE_WAIT = 30.0          # seconds before giving up on the worker
 HOTWORDS        = "Giya"        # the robot's name, see _serve()
+WHISPER_WINDOW_S = 10           # v1.4.0 (Lisa, sir): 10 s window, not 30 s
+CPU_THREADS     = 4
 START_WAIT      = 120.0         # a cold model load can be slow
 
 _proc = None
@@ -87,6 +89,19 @@ def _serve():
 
     try:
         from faster_whisper import WhisperModel
+        # v1.4.0 (Lisa, sir): Whisper's encoder always ran on a 30 s window,
+        # even for a 2 s clip - most of the time per transcribe on the Pi.
+        # faster-whisper pads every window to 3000 frames (pad_or_trim's
+        # default), so pad to WHISPER_WINDOW_S instead.
+        try:
+            import faster_whisper.transcribe as _fwt
+            from faster_whisper.audio import pad_or_trim as _pot
+
+            def _pad_to_window(array, length=None, *, axis=-1):
+                return _pot(array, length or WHISPER_WINDOW_S * 100, axis=axis)
+            _fwt.pad_or_trim = _pad_to_window
+        except Exception as e:
+            emit({"t": "log", "msg": f"10 s window not set: {e}"})
     except Exception as e:
         emit({"t": "fatal", "msg": f"faster_whisper import failed: {e}"})
         return
@@ -94,7 +109,7 @@ def _serve():
     try:
         t0 = time.time()
         model = WhisperModel(WHISPER_MODEL, device="cpu",
-                             compute_type=COMPUTE_TYPE)
+                             compute_type=COMPUTE_TYPE, cpu_threads=CPU_THREADS)
         emit({"t": "ready",
               "msg": f"{WHISPER_MODEL} {COMPUTE_TYPE} in {time.time()-t0:.1f}s"})
     except Exception as e:
@@ -108,6 +123,24 @@ def _serve():
             continue
         if path == "__quit__":
             return
+        # v1.4.0: a JSON line carries the robot name (hotwords) and max_s
+        # (only the first max_s seconds: long room talk)
+        hot, max_s = HOTWORDS, None
+        if path.startswith("{"):
+            try:
+                req = json.loads(path)
+                path = req.get("path", "")
+                hot = req.get("hotwords") or HOTWORDS
+                max_s = req.get("max_s")
+            except ValueError:
+                pass
+        audio = path
+        if max_s:
+            try:
+                from faster_whisper.audio import decode_audio
+                audio = decode_audio(path)[:int(float(max_s) * 16000)]
+            except Exception:
+                audio = path
         try:
             # FAST_SPEECH_V1: beam 5 (was greedy) is noticeably better at an
             # unusual name, and the clips are now whole utterances, so it is
@@ -118,19 +151,21 @@ def _serve():
             kw = dict(language="en", beam_size=5, without_timestamps=True,
                       vad_filter=True,                   # skip silence
                       vad_parameters=dict(min_silence_duration_ms=500),
-                      condition_on_previous_text=False)  # no repetition loops
+                      condition_on_previous_text=False,  # no repetition loops
+                      # v1.4.0 (Lisa, sir): no decode-again retries
+                      chunk_length=WHISPER_WINDOW_S, best_of=1, temperature=0.0)
             segments = None
             if use_hotwords:
                 try:
-                    segments, _ = model.transcribe(path, hotwords=HOTWORDS, **kw)
+                    segments, _ = model.transcribe(audio, hotwords=hot, **kw)
                 except TypeError:
                     use_hotwords = False         # older faster-whisper
             if segments is None:
                 try:
-                    segments, _ = model.transcribe(path, **kw)
+                    segments, _ = model.transcribe(audio, **kw)
                 except TypeError:                # very old: the v1.1.1 call
                     segments, _ = model.transcribe(
-                        path, language="en", beam_size=5, vad_filter=True,
+                        audio, language="en", beam_size=5, vad_filter=True,
                         condition_on_previous_text=False)
             text = " ".join(s.text for s in segments).lower().strip()
             for ch in ".,!?":
@@ -227,8 +262,9 @@ def start():
         return _spawn()
 
 
-def transcribe(wav_path):
+def transcribe(wav_path, hotwords=None, max_s=None):
     """Transcribe a file. Returns text, or "" on any failure.
+    hotwords: the robot's name(s) as a spelling hint; max_s: only the start.
 
     Always safe to call: a dead worker, a stuck worker or a missing file all
     give "" rather than raising, and the file is removed either way.
@@ -243,7 +279,11 @@ def transcribe(wav_path):
                 return ""
             t0 = time.time()
             try:
-                _proc.stdin.write(wav_path + "\n")
+                if hotwords or max_s:
+                    _proc.stdin.write(json.dumps({"path": wav_path, "hotwords": hotwords,
+                                                  "max_s": max_s}) + "\n")
+                else:
+                    _proc.stdin.write(wav_path + "\n")
                 _proc.stdin.flush()
             except Exception as e:
                 print(f"[STT] worker gone while sending ({e}) — restarting")

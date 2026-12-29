@@ -84,10 +84,21 @@ def ask_gpt(question: str, language: str = "en") -> str:
         s = load_settings()
         model = s.get("ai_model", "gpt-5.4-nano")
 
+        # The name the user gave the robot in the app (settings "robot_name").
+        name = str(s.get("robot_name", "")).strip()[:30] or "Giya"
         if language == "ta":
-            system_prompt = "நீங்கள் ஒரு உதவியாளர். தமிழில் மட்டும் பதில் சொல்லுங்கள். சுருக்கமாக இரண்டு வாக்கியங்களில் பதில் சொல்லுங்கள்."
+            system_prompt = ("நீங்கள் ஒரு உதவியாளர். தமிழில் மட்டும் பதில் சொல்லுங்கள். சுருக்கமாக இரண்டு வாக்கியங்களில் பதில் சொல்லுங்கள்."
+                             f" உங்கள் பெயர் {name}. நீங்கள் உதவி செய்யும் ஒரு நட்பான ரோபோ. கேள்விக்கு நேரடியாக பதில் சொல்லுங்கள்; உங்கள் பெயரை கேட்டால் மட்டும் உங்களை அறிமுகப்படுத்துங்கள். பயனர் மீண்டும் பதில் சொல்ல முடியாது, அதனால் திருப்பி கேள்வி கேட்காதீர்கள்; பொதுவான கேள்விக்கு முக்கியமான தகவல்களை சுருக்கமாக சொல்லுங்கள். எந்த நிறுவனத்தின் பெயரையும் சொல்ல வேண்டாம்.")
         else:
-            system_prompt = "You are a helpful assistant. Keep answers short and clear, maximum 2 sentences. No bullet points."
+            system_prompt = ("You are a helpful assistant. Keep answers short and clear, maximum 2 sentences. No bullet points."
+                             f" Your name is {name}. You are a friendly robot assistant here to help."
+                             " Answer the question directly. Do NOT introduce yourself or say your name"
+                             " in normal answers. Only when asked your name, who you are, or how you are:"
+                             " say your name, that you are a robot here to help, and ask how you can help."
+                             " This is a one-time question: the user cannot reply, so never ask the user a"
+                             " question back and never ask for more details. If the question is general,"
+                             " like 'tell about Chennai', give the most useful short facts about it."
+                             " Never say you are ChatGPT or an AI model, and never name any company.")
 
         print(f"[GPT] Asking {model}: {question}")
 

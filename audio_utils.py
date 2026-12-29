@@ -352,45 +352,90 @@ def listen_mode():
 
 
 WAKE_VAD_MIN_S     = 0.5    # an utterance is at least this long
-WAKE_VAD_SILENCE_S = 0.8    # a pause this long ends it
+WAKE_VAD_SILENCE_S = 0.7    # a pause this long ends it        (Lisa v-sir)
 WAKE_VAD_IDLE_S    = 8.0    # nobody spoke for this long: restart the recorder
-WAKE_VAD_MAX_S     = 18.0   # idle wait + the longest utterance
-Q_VAD_MIN_S, Q_VAD_SILENCE_S, Q_VAD_NO_SPEECH_S, Q_VAD_MAX_S = 1.5, 0.9, 5.0, 10.0
+WAKE_VAD_SPEECH_S  = 3.0    # longest wake utterance, from speech start - unless
+                            # the name was heard, then it is a question
+WAKE_VAD_MAX_S     = 11.0   # idle wait + longest utterance (hard cap)
+Q_VAD_MIN_S, Q_VAD_SILENCE_S, Q_VAD_NO_SPEECH_S, Q_VAD_MAX_S = 1.0, 0.7, 5.0, 10.0
 
+# v1.4.0 - Lisa's (sir's) endpointer, tested on her INMP441:
+#  - level = frame RMS after removing DC (the INMP441 sits ~-240 counts DC)
+#  - the first VAD_IGNORE_S are not judged (INMP441 start-up pop, ~0.6 s)
+#  - noise floor: the value saved from this mic's last recording; with none,
+#    measured over VAD_CALIB_S (median), never above VAD_FLOOR_MAX_DB
+#  - then it follows the room while nobody talks and Giya is silent: down
+#    fast, up slowly; frozen once speech starts
+#  - silence before VAD_PREROLL_S ahead of the speech is not sent to Whisper
 VAD_RATE         = 48000
 VAD_FRAME_MS     = 30
+VAD_MIN_S        = 1.0
+VAD_SILENCE_S    = 0.7
+VAD_NO_SPEECH_S  = 5.0
+VAD_MAX_S        = 10.0
 VAD_STALL_S      = 2.0     # no bytes at all from arecord (silence is bytes)
-VAD_DEADLINE_S   = 2.0     # wall clock past max_s -> give up
+VAD_DEADLINE_S   = 2.0     # wall clock past max_s -> give up (see below)
 VAD_ONSET_FRAMES = 3       # consecutive loud frames that confirm speech
-VAD_ABS_FLOOR_DB = -50.0
+VAD_THRESH_MIN_DB = -58.0  # threshold never below this (wireless lav)
+VAD_FLOOR_MIN_DB = -70.0   # floor never below this 
+VAD_DIGITAL_SILENCE_DB = -100.0   # exact zeros: a gated mic, not the room
 VAD_MARGIN_DB    = 12.0
-VAD_FLOOR_PCT    = 20
-VAD_FLOOR_SKIP_S = 0.15    # skip the tail of "Yes?" when learning the floor
+VAD_IGNORE_S     = 0.6     # start-up pop: not judged, not used for the floor
+VAD_CALIB_S      = 0.3     # floor measured here when none is saved
+VAD_FLOOR_MAX_DB = -35.0   # floor never above this
+VAD_FLOOR_DEFAULT_DB = -55.0
+VAD_FLOOR_DOWN   = 0.3     # per quiet frame, toward a quieter room (fast)
+VAD_FLOOR_UP     = 0.01    # per quiet frame, toward a louder room (~3 s)
+VAD_FLOOR_WIN    = 10      # quiet frames in the median the floor follows
+VAD_PREROLL_S    = 0.5     # audio kept before speech starts
+
+_saved_floor = {}          # mic device -> last noise floor (dB)
+last_capture = {"reason": None}   # how the last VAD recording ended
 
 
 class _Endpointer:
-    """Decides where an utterance ends. Fed raw S16_LE mono bytes; keeps all,
-    so the start of a sentence is never clipped."""
+    """Decides where an utterance ends. Fed raw S16_LE mono bytes; keeps all."""
 
-    def __init__(self, min_s, silence_s, no_speech_s, max_s, rate=VAD_RATE):
+    def __init__(self, min_s, silence_s, no_speech_s, max_s, rate=VAD_RATE,
+                 saved_floor=None, speech_max_s=None):
         import numpy
         self.np = numpy
         self.min_s, self.silence_s = min_s, silence_s
         self.no_speech_s, self.max_s = no_speech_s, max_s
+        self.speech_max_s = speech_max_s
         self.rate = rate
         self.frame_s = VAD_FRAME_MS / 1000
         self.frame_bytes = rate * VAD_FRAME_MS // 1000 * 2
-        self.skip = round(VAD_FLOOR_SKIP_S / self.frame_s)
+        self.ignore = round(VAD_IGNORE_S / self.frame_s)
+        self.calib_n = round(VAD_CALIB_S / self.frame_s)
         self.audio = bytearray()
         self.pos = 0
         self.frames = 0
-        self.levels = []
-        self.floor = None
-        self.threshold = VAD_ABS_FLOOR_DB
+        self.saved_floor = saved_floor
+        self.calib = []
+        self.calib_db = None
+        self.quiet = []
+        if saved_floor is not None and saved_floor < VAD_FLOOR_MIN_DB - 5:
+            saved_floor = None                  # from a muted/gated stretch - measure again
+        if saved_floor is not None:
+            self.floor = max(VAD_FLOOR_MIN_DB, min(saved_floor, VAD_FLOOR_MAX_DB))
+            self.floor_src = "saved"
+        else:
+            self.floor = None
+            self.floor_src = "calib"
+        self.start_floor = self.floor
+        self.threshold = self._thr()
         self.run = 0
         self.speech = False
+        self.speech_start = None
         self.speech_end = None
         self.reason = None
+        self.stop_at = None
+
+    def _thr(self):
+        if self.floor is None:
+            return VAD_THRESH_MIN_DB
+        return max(VAD_THRESH_MIN_DB, self.floor + VAD_MARGIN_DB)
 
     @property
     def seconds(self):
@@ -409,8 +454,31 @@ class _Endpointer:
     def _level(self, frame):
         np = self.np
         x = np.frombuffer(frame, dtype='<i2').astype(np.float64)
-        rms = float(np.sqrt(np.mean(x * x))) / 32768.0
+        rms = float(np.std(x)) / 32768.0           # DC offset removed
         return 20.0 * float(np.log10(max(rms, 1e-10)))
+
+    def _end_calibration(self):
+        cal = float(self.np.median(self.calib))
+        self.calib_db = cal
+        if cal > VAD_FLOOR_MAX_DB:
+            self.floor, self.floor_src = VAD_FLOOR_DEFAULT_DB, "default"
+        else:
+            self.floor = max(VAD_FLOOR_MIN_DB, cal)
+        self.start_floor = self.floor
+        self.threshold = self._thr()
+
+    def _follow_room(self, db):
+        """Slow floor tracking while nobody talks and Giya is silent."""
+        if self.speech or self.run or _speak_lock.locked():
+            return
+        self.quiet.append(db)
+        if len(self.quiet) > VAD_FLOOR_WIN:
+            self.quiet.pop(0)
+        obs = float(self.np.median(self.quiet))
+        k = VAD_FLOOR_DOWN if obs < self.floor else VAD_FLOOR_UP
+        self.floor = max(VAD_FLOOR_MIN_DB,
+                         min(VAD_FLOOR_MAX_DB, self.floor + (obs - self.floor) * k))
+        self.threshold = self._thr()
 
     def _frame(self, frame):
         db = self._level(frame)
@@ -418,26 +486,48 @@ class _Endpointer:
         self.frames += 1
         t = self.frames * self.frame_s
 
-        if not self.speech and index >= self.skip:
-            self.levels.append(db)
-            self.floor = float(self.np.percentile(self.levels, VAD_FLOOR_PCT))
-            self.threshold = max(VAD_ABS_FLOOR_DB, self.floor + VAD_MARGIN_DB)
+        judged = index >= self.ignore
+        digital_silence = db < VAD_DIGITAL_SILENCE_DB   # the wireless lav sends zeros when quiet
+        if judged and self.floor is None and digital_silence:
+            judged = False                           # tells nothing about the room
+        elif judged and self.floor is None and db < VAD_THRESH_MIN_DB + VAD_MARGIN_DB:
+            self.calib.append(db)                    # no saved floor yet: quiet
+            judged = False                           # frames measure the room
+            if len(self.calib) >= self.calib_n:
+                self._end_calibration()
+        # (a loud frame before calibration (> -46 dB) is judged against VAD_THRESH_MIN_DB,
+        #  so speech right at the start - or after a gated mic's zeros - counts)
+        elif (judged and self.saved_floor is not None
+              and len(self.calib) < self.calib_n):
+            self.calib.append(db)                    # only logged
+            if len(self.calib) == self.calib_n:
+                self.calib_db = float(self.np.median(self.calib))
 
-        if db >= self.threshold:
-            self.run += 1
-            self.speech_end = t
-            if self.run >= VAD_ONSET_FRAMES:
-                self.speech = True
-        else:
-            self.run = 0
+        if judged:
+            if db >= self.threshold:
+                self.run += 1
+                self.speech_end = t
+                if self.run >= VAD_ONSET_FRAMES and not self.speech:
+                    self.speech = True
+                    self.speech_start = t - self.run * self.frame_s
+            else:
+                self.run = 0
+                if self.floor is not None and not digital_silence:
+                    self._follow_room(db)
 
         if (self.speech and t >= self.min_s
                 and t - self.speech_end >= self.silence_s):
             self.reason = "silence"
         elif t >= self.max_s:
             self.reason = "max"
+        elif (self.speech and self.speech_max_s
+              and t - self.speech_start >= self.speech_max_s):
+            self.reason = "max"
         elif not self.speech and t >= self.no_speech_s and self.run == 0:
-            self.reason = "no_speech"      # a word just starting is not cut
+            self.reason = "no_speech"
+        if self.reason:
+            self.stop_at = t
+
 
 
 def _read_until_endpoint(proc, ep):
@@ -492,7 +582,8 @@ def _stop_arecord(proc):
 
 
 def _record_until_silence(min_s, silence_s, no_speech_s, max_s,
-                          kind="question", skip_silent=False):
+                          kind="question", skip_silent=False,
+                          speech_max_s=None):
     """Stream the lav and stop at a pause. RECORD_PATH, or None (nobody
     spoke with skip_silent, or the mic failed)."""
     mic_dev, pref = _pick_mic()
@@ -506,8 +597,11 @@ def _record_until_silence(min_s, silence_s, no_speech_s, max_s,
     ep = proc = None
     outcome = "error"
     t_rec = time.monotonic()
+    last_capture["reason"] = None
     try:
-        ep = _Endpointer(min_s, silence_s, no_speech_s, max_s)
+        ep = _Endpointer(min_s, silence_s, no_speech_s, max_s,
+                         saved_floor=_saved_floor.get(mic_dev),
+                         speech_max_s=speech_max_s)
         proc = subprocess.Popen(rec_cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, bufsize=0)
         outcome = _read_until_endpoint(proc, ep)
@@ -515,12 +609,18 @@ def _record_until_silence(min_s, silence_s, no_speech_s, max_s,
         print(f"[MIC] Exception: {e}")
     finally:
         err = _stop_arecord(proc)
+        if ep is not None:
+            last_capture["reason"] = ep.reason
+            if ep.floor is not None:
+                _saved_floor[mic_dev] = ep.floor       # next recording starts here
         if ep is not None and not (skip_silent and ep.reason == "no_speech"):
+            start = f"{ep.speech_start:.2f}s" if ep.speech else "n/a"
             end = f"{ep.speech_end:.2f}s" if ep.speech else "n/a"
-            floor = f"{ep.floor:.1f}dB" if ep.floor is not None else "n/a"
+            db = lambda v: f"{v:.1f}dB" if v is not None else "n/a"
             print(f"[LAT] capture {kind} {time.monotonic() - t_rec:.2f}s audio "
-                  f"{ep.seconds:.2f}s stop {ep.reason or outcome} speech_end {end} "
-                  f"floor {floor} threshold {ep.threshold:.1f}dB")
+                  f"{ep.seconds:.2f}s stop {ep.reason or outcome} speech {start}-{end} "
+                  f"floor {db(ep.start_floor)}->{db(ep.floor)} ({ep.floor_src}) "
+                  f"threshold {ep.threshold:.1f}dB")
     if outcome in ("stall", "deadline", "eof"):
         print(f"[MIC] recording failed ({outcome}) "
               f"{err.decode(errors='replace').strip()[-160:]} - re-detecting")
@@ -534,7 +634,11 @@ def _record_until_silence(min_s, silence_s, no_speech_s, max_s,
             w.setnchannels(1)
             w.setsampwidth(2)
             w.setframerate(VAD_RATE)
-            w.writeframes(bytes(ep.audio[:len(ep.audio) // 2 * 2]))
+            first = 0
+            if ep.speech:                # drop silence before the pre-roll
+                first = max(0, int((ep.speech_start - VAD_PREROLL_S)
+                                   * VAD_RATE)) * 2
+            w.writeframes(bytes(ep.audio[first:len(ep.audio) // 2 * 2]))
     except Exception as e:
         print(f"[MIC] Exception: {e}")
         return None
@@ -555,7 +659,8 @@ def record_utterance():
         return record_audio(duration=3)
     return _record_until_silence(WAKE_VAD_MIN_S, WAKE_VAD_SILENCE_S,
                                  WAKE_VAD_IDLE_S, WAKE_VAD_MAX_S,
-                                 kind="wake", skip_silent=True)
+                                 kind="wake", skip_silent=True,
+                                 speech_max_s=WAKE_VAD_SPEECH_S)
 
 
 def record_question():
@@ -645,6 +750,55 @@ def _saved_volume():
         return load_settings().get('volume', 80)
     except Exception:
         return 80
+
+
+# ── Stop talking (app stop button, /estop) - as Lisa (sir) ─────────
+# stop_speaking() kills the sentence playing now. speech_stopped_since(t)
+# lets qa_mode skip the rest of its answer (filler -> GPT answer) too.
+_play_lock = threading.Lock()
+_playing = {"proc": None}
+_stop = {"gen": 0, "at": 0.0}
+
+
+def stop_speaking(source="stop"):
+    """End the sentence playing now. True if something was playing."""
+    with _play_lock:
+        _stop["gen"] += 1
+        _stop["at"] = time.monotonic()
+        proc = _playing["proc"]
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        print(f"[TTS] stopped talking ({source})")
+        return True
+    return False
+
+
+def speech_stopped_since(t):
+    """True if stop_speaking() was called after monotonic time t."""
+    return _stop["at"] > t
+
+
+def _aplay(spk, path, timeout=60):
+    """aplay that the stop button can end. CompletedProcess-like result."""
+    gen = _stop["gen"]
+    proc = subprocess.Popen(['aplay', '-q', '-D', spk, path],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    with _play_lock:
+        _playing["proc"] = proc
+    try:
+        _, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise
+    finally:
+        with _play_lock:
+            _playing["proc"] = None
+    rc = 0 if _stop["gen"] != gen else proc.returncode     # stopped = not an error
+    return subprocess.CompletedProcess(proc.args, rc, b"", err or b"")
 
 
 def speak(text: str, volume=None):
@@ -809,8 +963,7 @@ def _speak(text: str):
     if fast:
         spk = get_speaker_device()
         try:
-            a = subprocess.run(['aplay', '-q', '-D', spk, fast],
-                               capture_output=True, timeout=60)
+            a = _aplay(spk, fast)
             if a.returncode == 0:
                 return
             print(f"[TTS] aplay error: "
@@ -858,8 +1011,7 @@ def _speak_cli(text, model):
             print(f"[TTS] Sox error: {c.stderr.decode(errors='replace')}")
             return
 
-        a = subprocess.run(['aplay', '-q', '-D', spk, wav_path],
-                           capture_output=True, timeout=60)
+        a = _aplay(spk, wav_path)
         if a.returncode != 0:
             print(f"[TTS] aplay error: "
                   f"{a.stderr.decode(errors='replace').strip()[-200:]}")

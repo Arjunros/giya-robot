@@ -25,6 +25,14 @@
   5. Buzzer on GPIO 35 (active buzzer; set BUZZER_PASSIVE for a passive one).
      One short beep at power-on so you know it works.
 
+  6. OA and AUD are two separate switches, as on the demo Lisa (Pi v1.4.0):
+       OA  (HARDWARE:ON/OFF or OA:ON/OFF)  stop before something in front
+       AUD (AUD:ON/OFF)                    PERSON_DETECTED for the welcome
+     and the app's two sliders: OBST:<cm> (stop distance) and DETECT:<cm>
+     (greeting distance). Replies OBST_OK / DETECT_OK / AUD_STATE.
+     A greeting fires when someone ARRIVES and re-arms only after the way
+     is clear again (and the 10 s cooldown), so a wall is greeted once.
+
   Unchanged: wheels, elbow servos (GPIO 6 / 7), TF-Luna (I2C 14 / 21),
   obstacle stop + greeting, shutdown button (GPIO 15), UART to the Pi
   (RX 18, TX 17), all commands.
@@ -65,8 +73,10 @@
 #define SDA_PIN       14
 #define SCL_PIN       21
 #define LUNA_ADDR     0x10
-#define OBSTACLE_DIST 50
-#define DETECT_DIST   150
+#define OBSTACLE_DIST 50          // default; the app's slider sends OBST:<cm>
+#define DETECT_DIST   150         // default; the app's slider sends DETECT:<cm>
+#define RANGE_MIN_CM  10
+#define RANGE_MAX_CM  300
 #define COOLDOWN_MS   10000
 
 // ── TEMPERATURE / BUZZER / BATTERY (v2, as the demo Lisa) ──
@@ -129,7 +139,11 @@ unsigned long lastLuna         = 0;
 unsigned long lastServoUpdate  = 0;
 unsigned long lastCmdTime      = 0;
 bool          robotMoving      = false;
-bool          hardwareEnabled  = true;
+bool          hardwareEnabled  = true;   // OA: stop before obstacles
+bool          audEnabled       = true;   // AUD: greet a person who comes close
+int           obstacleDist     = OBSTACLE_DIST;
+int           detectDist       = DETECT_DIST;
+bool          greetArmed       = true;   // re-armed once the way is clear
 bool          shutdownTriggered = false;
 unsigned long latchOffAt        = 0;   // when power is cut
 unsigned long lastCountMsg      = 0;
@@ -310,7 +324,7 @@ void homeServos() {
 
 // ── TF-LUNA ────────────────────────────────────────────────
 void readLuna() {
-  if (!hardwareEnabled) return;
+  if (!hardwareEnabled && !audEnabled) return;   // both off: sensor idle
   if (millis() - lastLuna < 100) return;
   lastLuna = millis();
 
@@ -334,7 +348,7 @@ void readLuna() {
   if (dist <= 0 || dist > 800) return;
 
   lunaDistance  = dist;
-  obstacleAhead = (dist < OBSTACLE_DIST);
+  obstacleAhead = hardwareEnabled && (dist < obstacleDist);
 
   if (obstacleAhead && strcmp(currentDir, "forward") == 0) {
     stopMotors();
@@ -345,13 +359,14 @@ void readLuna() {
     Serial.println(dist);
   }
 
-  if (dist < DETECT_DIST
+  if (dist > detectDist + 20) greetArmed = true;    // the way is clear again
+  if (audEnabled && greetArmed
+      && dist < detectDist
       && !robotMoving
       && strcmp(currentDir, "stop") == 0
       && millis() - lastGreeted > COOLDOWN_MS) {
     lastGreeted = millis();
-    stopMotors();
-    strcpy(savedDir, "stop");
+    greetArmed = false;
     PiSerial.print("PERSON_DETECTED:");
     PiSerial.println(dist);
     Serial.print("[LUNA] PERSON DETECTED: ");
@@ -703,6 +718,24 @@ void handleCommand(char* buf) {
     } else {
       Serial.print("[IGNORE] "); Serial.println(part);
     }
+  }
+  else if (strncmp(buf, "OBST:", 5) == 0) {
+    obstacleDist = constrain(atoi(buf + 5), RANGE_MIN_CM, RANGE_MAX_CM);
+    PiSerial.print("OBST_OK:"); PiSerial.println(obstacleDist);
+  }
+  else if (strncmp(buf, "DETECT:", 7) == 0) {
+    detectDist = constrain(atoi(buf + 7), RANGE_MIN_CM, RANGE_MAX_CM);
+    PiSerial.print("DETECT_OK:"); PiSerial.println(detectDist);
+  }
+  else if (strcmp(buf, "AUD:ON") == 0 || strcmp(buf, "AUD:OFF") == 0) {
+    audEnabled = (strcmp(buf, "AUD:ON") == 0);
+    greetArmed = true;
+    PiSerial.println(audEnabled ? "AUD_STATE:ON" : "AUD_STATE:OFF");
+  }
+  else if (strcmp(buf, "OA:ON") == 0 || strcmp(buf, "OA:OFF") == 0) {
+    hardwareEnabled = (strcmp(buf, "OA:ON") == 0);
+    obstacleAhead   = false;
+    PiSerial.println(hardwareEnabled ? "HW:ON" : "HW:OFF");
   }
   else if (strcmp(buf, "HARDWARE:ON") == 0) {
     hardwareEnabled = true;
