@@ -1367,18 +1367,25 @@ def handle_volume():
 def set_obstacle_avoidance(enabled, source="app"):
     """Shared by the app route and the gamepad (main.py)."""
     global hardware_enabled
+    changed = bool(enabled) != hardware_enabled
     hardware_enabled = bool(enabled)
     print(f"[HARDWARE] {'Enabled' if hardware_enabled else 'Disabled'} "
-          f"(from {source})")
+          f"(from {source}){'' if changed else ' - no change'}")
     send_to_esp32(f"HARDWARE:{'ON' if hardware_enabled else 'OFF'}")
-    # joystick_actions hook: announce the app's obstacle switch too
+    # v1.4.1: announce only a real change. The app also re-sends the OA
+    # state along with other switches (AUD), and Giya kept saying
+    # "Obstacle avoidance on" when only the welcome speech was switched.
+    if changed:
+        _announce_switch("Obstacle avoidance " + ("on" if hardware_enabled else "off"))
+    return hardware_enabled
+
+
+def _announce_switch(text):
     try:
         import joystick_actions
-        joystick_actions._say("Obstacle avoidance " +
-                              ("on" if hardware_enabled else "off"))
+        joystick_actions._say(text)
     except Exception as _je:
         print(f"[HARDWARE] announce failed: {_je}")
-    return hardware_enabled
 
 
 # ── AUD (welcome speech) + ranges from the app (v1.4.0, as Lisa) ────
@@ -1446,6 +1453,7 @@ def _save_prefs_soon():
 @require_control_session
 def handle_aud():
     global aud_enabled
+    before = aud_enabled
     v = (request.args.get('value') or request.args.get('state') or '').strip().lower()
     if v in ('on', 'up', '1', 'true', 'yes'):
         aud_enabled = True
@@ -1453,6 +1461,8 @@ def handle_aud():
         aud_enabled = False
     else:                                   # no value: toggle
         aud_enabled = not aud_enabled
+    if aud_enabled != before:               # v1.4.1: say what really changed
+        _announce_switch("Welcome speech " + ("on" if aud_enabled else "off"))
     send_to_esp32(f"AUD:{'ON' if aud_enabled else 'OFF'}")
     _save_prefs_soon()
     print(f"[AUD] welcome speech when a person comes: {'ON' if aud_enabled else 'OFF'}")
