@@ -193,9 +193,83 @@ def speak_welcome():
     send_to_esp32("RESUME")
     print("[ESP32] Resume sent after welcome")
 
+# ── Battery + temperature from the ESP32 (firmware v2, as the demo Lisa) ──
+# BAT:<pct>:<volts> and TEMP:<c> every 5 s, BAT_LOW / BAT_OK, TEMP_ALERT /
+# TEMP_OK, TEMP_SENSOR / BAT_SENSOR FAULT|OK. Older than POWER_STALE_S = unknown.
+POWER_STALE_S = 30
+power_state = {"battery": None, "battery_volts": None, "battery_at": 0,
+               "battery_low": False, "temperature": None, "temperature_at": 0,
+               "temp_alert": False}
+
+
+def _speak_async(text):
+    def run():
+        try:
+            from audio_utils import speak
+            speak(text)
+        except Exception as e:
+            print(f"[POWER] could not speak: {e}")
+    threading.Thread(target=run, daemon=True).start()
+
+
+def esp_power_line(line):
+    """True if the line was a battery / temperature report (handled here)."""
+    p = power_state
+    try:
+        if line.startswith("BAT:"):
+            parts = line[4:].split(":")
+            p["battery"] = max(0, min(100, int(parts[0])))
+            p["battery_volts"] = float(parts[1]) if len(parts) > 1 else None
+            p["battery_at"] = time.time()
+        elif line.startswith("BAT_LOW:"):
+            if not p["battery_low"]:
+                print(f"[POWER] battery low: {line[8:]} %")
+                _speak_async("My battery is low. Please charge me soon.")
+            p["battery_low"] = True
+        elif line.startswith("BAT_OK:"):
+            p["battery_low"] = False
+        elif line.startswith("BAT_SENSOR:FAULT"):
+            p["battery_at"] = 0
+        elif line.startswith("TEMP:"):
+            p["temperature"] = round(float(line[5:].split()[0]), 1)
+            p["temperature_at"] = time.time()
+        elif line.startswith("TEMP_ALERT:"):
+            p["temperature"] = round(float(line[11:].split()[0]), 1)
+            p["temperature_at"] = time.time()
+            if not p["temp_alert"]:
+                print(f"[POWER] HIGH TEMPERATURE {p['temperature']} C")
+                _speak_async("I am getting too hot. Please let me cool down.")
+            p["temp_alert"] = True
+        elif line.startswith("TEMP_OK:"):
+            p["temp_alert"] = False
+        elif line.startswith("TEMP_SENSOR:FAULT"):
+            p["temperature_at"] = 0
+        elif not line.startswith(("TEMP_SENSOR:", "BAT_SENSOR:")):
+            return False
+        return True
+    except (ValueError, IndexError):
+        return True
+
+
+def power_fields():
+    now = time.time()
+    p = power_state
+    batt_ok = p["battery"] is not None and now - p["battery_at"] < POWER_STALE_S
+    temp_ok = p["temperature"] is not None and now - p["temperature_at"] < POWER_STALE_S
+    return {"battery": p["battery"] if batt_ok else 100,
+            "battery_known": bool(batt_ok),
+            "battery_volts": p["battery_volts"] if batt_ok else None,
+            "battery_low": bool(p["battery_low"]),
+            "temperature": p["temperature"] if temp_ok else None,
+            "temperature_known": bool(temp_ok),
+            "temp_alert": bool(p["temp_alert"])}
+
+
 # ── Shared Shutdown ────────────────────────────────────────
-def do_shutdown():
-    print("[SHUTDOWN] Step 1 - starting")
+def do_shutdown(reason_line=""):
+    """reason_line: the ESP32's SHUTDOWN line. SHUTDOWN:TEMP:<c> /
+    SHUTDOWN:BATTERY:<pct> = a safety shutdown: Giya says why first."""
+    print(f"[SHUTDOWN] Step 1 - starting {reason_line}")
     try:
         from eyes import set_state
         set_state("obstacle")
@@ -211,6 +285,13 @@ def do_shutdown():
         time.sleep(2)
     except: pass
     print("[SHUTDOWN] Step 4 - playing audio")
+    if "BATTERY" in reason_line or "TEMP" in reason_line:
+        try:
+            from audio_utils import speak
+            speak("My battery is empty. Shutting down." if "BATTERY" in reason_line
+                  else "I am too hot. Shutting down to cool down.")
+        except Exception as e:
+            print(f"[SHUTDOWN] could not say why: {e}")
     try:
         shutdown_wav = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                     "shutdown.wav")
@@ -258,6 +339,10 @@ def esp32_reader():
                     if not line:
                         continue
                     last_data = time.time()
+                    if esp_power_line(line):          # BAT / TEMP: every 5 s, quiet
+                        if not line.startswith(("BAT:", "TEMP:")):
+                            print(f"[ESP32] << {line}")
+                        continue
                     print(f"[ESP32] << {line}")
                     if line.startswith("PERSON_DETECTED:"):
                         dist = line.split(":")[1]
@@ -285,8 +370,9 @@ def esp32_reader():
 
                     # ── BUTTON SHUTDOWN FROM ESP32 ─────────────
                     elif line.startswith("SHUTDOWN"):
-                        print("[ESP32] Button shutdown received!")
-                        threading.Thread(target=do_shutdown, daemon=True).start()
+                        print(f"[ESP32] Shutdown from the ESP32: {line}")
+                        threading.Thread(target=do_shutdown, args=(line,),
+                                         daemon=True).start()
 
                     elif any(x in line for x in ["ready","READY","Giya","BLOCKED","LATCH","HW:"]):
                         print(f"[ESP32] {line}")
@@ -483,7 +569,7 @@ def ping():
 def status():
     response = {
         "status": "ok",
-        "battery": 100,          # no battery sensor on this robot
+        **power_fields(),        # firmware v2: real battery % + temperature
         "wifi": True,
         # Was hardcoded True. Now reports whether the serial port is actually
         # open, so an unplugged ESP32 shows as disconnected instead of the app

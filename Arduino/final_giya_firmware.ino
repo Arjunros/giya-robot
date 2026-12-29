@@ -1,3 +1,35 @@
+/*
+  GIYA ESP32-S3 firmware - v2 (2026-12-29)
+
+  Same board as the demo Lisa. New in v2 (ported from the demo Lisa firmware):
+
+  1. Power latch on GPIO 36 (was 35 - on this board GPIO 35 is the buzzer).
+  2. Temperature: LM35 on GPIO 16. Median of 15 samples every 0.5 s, spikes
+     ignored (a real temperature changes slowly), smoothed.
+       TEMP:<C>           every 5 s
+       TEMP_ALERT:<C>     at/above TEMP_ALERT_C (3 readings in a row) - the
+                          buzzer beeps in bursts
+       TEMP_OK:<C>        back below TEMP_CLEAR_C - buzzer stops
+       TEMP_SENSOR:FAULT  LM35 not reading (unplugged): never alarms
+  3. Battery: 3S pack through the divider on GPIO 1, % from the measured
+     table (same as the demo Lisa). Measured only with the wheels stopped
+     (driving pulls the voltage down).
+       BAT:<percent>:<pack volts>   every 5 s
+       BAT_LOW:<percent>  once at 20 % - two short beeps, again every 60 s
+       BAT_OK:<percent>   back above 25 % (charged)
+       BAT_SENSOR:FAULT   no reading (e.g. on USB power at the bench)
+  4. Safety shutdown: too hot (>= TEMP_SHUTDOWN_C) or battery < 10 % for
+     10 s in a row -> "SHUTDOWN:TEMP:<C>" / "SHUTDOWN:BATTERY:<pct>"; the Pi
+     says why and shuts down, the latch cuts power after 25 s. A sensor that
+     is not reading never causes a shutdown.
+  5. Buzzer on GPIO 35 (active buzzer; set BUZZER_PASSIVE for a passive one).
+     One short beep at power-on so you know it works.
+
+  Unchanged: wheels, elbow servos (GPIO 6 / 7), TF-Luna (I2C 14 / 21),
+  obstacle stop + greeting, shutdown button (GPIO 15), UART to the Pi
+  (RX 18, TX 17), all commands.
+*/
+
 #include <HardwareSerial.h>
 #include <Wire.h>
 #include <ESP32Servo.h>
@@ -21,7 +53,7 @@
 #define SERVO_R_PIN  7
 
 // ── LATCH PIN ──────────────────────────────────────────────
-#define LATCH_PIN 35
+#define LATCH_PIN 36              // v2: same board as the demo Lisa (35 = buzzer)
 
 // ── SHUTDOWN BUTTON ────────────────────────────────────────
 #define SHUTDOWN_BTN  15
@@ -36,6 +68,38 @@
 #define OBSTACLE_DIST 50
 #define DETECT_DIST   150
 #define COOLDOWN_MS   10000
+
+// ── TEMPERATURE / BUZZER / BATTERY (v2, as the demo Lisa) ──
+#define TEMP_PIN        16       // LM35 OUT. Must be GPIO 1-20 on the ESP32-S3
+#define BUZZER_PIN      35
+#define BUZZER_PASSIVE  false    // false = active buzzer (beeps on HIGH)
+#define BUZZER_TONE_HZ  2700     // passive buzzer only
+#define TEMP_ALERT_C    55.0f    // alarm at or above this ...
+#define TEMP_CLEAR_C    50.0f    // ... until it drops below this
+#define TEMP_SENSOR_MIN 1.0f     // below this the LM35 is unplugged, not cold
+#define TEMP_SENSOR_MAX 125.0f   // above this it is a wiring fault, not heat
+#define TEMP_MAX_STEP_C 8.0f     // a jump bigger than this between readings ...
+#define TEMP_JUMP_CONFIRM 4      // ... counts only if 4 readings in a row agree
+#define TEMP_READ_MS    500
+#define TEMP_REPORT_MS  5000
+#define TEMP_SHUTDOWN_C 55.0f    // shut down at or above this (for SAFETY_HOLD_MS)
+
+#define BAT_PIN          1       // ADC_BAT. Must be GPIO 1-20 on the ESP32-S3
+#define BAT_DIVIDER      4.286f  // pack volts / pin volts (12.60 / 2.94)
+#define BAT_CAL_MV       0       // + if the ESP32 reads lower than your meter
+#define BAT_READ_MS      1000
+#define BAT_REPORT_MS    5000
+#define BAT_IDLE_MS      2000    // wheels stopped this long before measuring
+#define BAT_LOW_PCT      20
+#define BAT_LOW_CLEAR    25
+#define BAT_LOW_BEEP_MS  60000   // low battery: two short beeps this often
+#define BAT_SHUTDOWN_PCT 10      // shut down below this (for SAFETY_HOLD_MS)
+#define BAT_SENSOR_MIN_MV 1000   // pin below this = no battery reading, not empty
+#define SAFETY_HOLD_MS   10000   // condition must last this long (no false alarms)
+#define SAFETY_LATCH_OFF_MS 25000 // Pi says why + shuts down before power is cut
+// Measured (demo Lisa): voltage at the ESP32 pin for 0,10,20 ... 100 %
+const int BAT_TABLE_MV[11] = {2260, 2330, 2400, 2450, 2520, 2590,
+                              2660, 2730, 2800, 2870, 2940};
 
 HardwareSerial PiSerial(2);
 Servo servoL;
@@ -69,6 +133,30 @@ bool          hardwareEnabled  = true;
 bool          shutdownTriggered = false;
 unsigned long latchOffAt        = 0;   // when power is cut
 unsigned long lastCountMsg      = 0;
+
+// ── TEMPERATURE / BATTERY / BUZZER STATE (v2) ──────────────
+float         tempC            = NAN;   // smoothed, NAN until the first read
+bool          tempAlert        = false;
+bool          tempFault        = false;
+int           tempHotCount     = 0;
+int           tempJumpCount    = 0;
+unsigned long lastTempRead     = 0;
+unsigned long lastTempReport   = 0;
+unsigned long buzzStepAt       = 0;
+int           buzzStep         = 0;
+bool          buzzerOn         = false;
+unsigned long beepUntil        = 0;     // short beeps (power-on, low battery)
+int           beepsLeft        = 0;
+float         batMv            = NAN;   // smoothed pin voltage, NAN until read
+int           batPct           = -1;    // -1 until the first reading
+bool          batLow           = false;
+bool          batFault         = false;
+unsigned long lastBatRead      = 0;
+unsigned long lastBatReport    = 0;
+unsigned long lastLowBeep      = 0;
+unsigned long motorsStoppedAt  = 0;
+void buzzer(bool on);
+void startShutdown(bool fromButton, const char* reason = NULL);
 
 // ── BUTTON STATE ───────────────────────────────────────────
 unsigned long btnPressStart = 0;
@@ -106,6 +194,7 @@ void stopMotors() {
   ledcWrite(RPWM_R, 0);
   ledcWrite(LPWM_R, 0);
   strcpy(currentDir, "stop");
+  if (robotMoving) motorsStoppedAt = millis();     // battery: wait for it to settle
   robotMoving = false;
   Serial.println("[MOTOR] STOP");
 }
@@ -277,7 +366,7 @@ void readLuna() {
 //
 // fromButton: the button started it, so the Pi must be told to shut down.
 // From LATCH:OFF the Pi is already shutting down.
-void startShutdown(bool fromButton) {
+void startShutdown(bool fromButton, const char* reason) {
   if (shutdownTriggered) {
     // Already counting down (e.g. button pressed, then the Pi's own
     // LATCH:OFF arrives). Confirm again so the Pi stops retrying.
@@ -285,14 +374,18 @@ void startShutdown(bool fromButton) {
     return;
   }
   shutdownTriggered = true;
-  latchOffAt   = millis() + LATCH_OFF_MS;
+  unsigned long offMs = reason ? SAFETY_LATCH_OFF_MS : LATCH_OFF_MS;
+  latchOffAt   = millis() + offMs;
   lastCountMsg = 0;
 
   stopMotors();
   strcpy(savedDir, "stop");
   homeServos();
 
-  if (fromButton) {
+  if (reason) {
+    PiSerial.print("SHUTDOWN:"); PiSerial.println(reason);
+    Serial.print("[SAFETY] shutdown: "); Serial.println(reason);
+  } else if (fromButton) {
     PiSerial.println("SHUTDOWN");
     Serial.println("[LATCH] Button held 3s - SHUTDOWN sent to Pi");
   } else {
@@ -300,7 +393,7 @@ void startShutdown(bool fromButton) {
   }
   PiSerial.println("LATCH:COUNTDOWN");
   Serial.print("[LATCH] power cut in ");
-  Serial.print(LATCH_OFF_MS / 1000);
+  Serial.print(offMs / 1000);
   Serial.println("s");
 }
 
@@ -309,6 +402,7 @@ void pollLatch() {
   unsigned long now = millis();
   if ((long)(now - latchOffAt) >= 0) {
     Serial.println("[LATCH] OFF - cutting power now");
+    buzzer(false);
     stopMotors();
     servoL.detach();
     servoR.detach();
@@ -355,6 +449,184 @@ void checkButton() {
   else if (pressed && btnWasPressed && now - btnPressStart >= LONG_PRESS_MS) {
     Serial.println("[BTN] Long press 3s - initiating shutdown!");
     startShutdown(true);
+  }
+}
+
+// ── BUZZER (v2) ────────────────────────────────────────────
+void buzzer(bool on) {
+  if (on == buzzerOn) return;
+  buzzerOn = on;
+  if (BUZZER_PASSIVE) ledcWriteTone(BUZZER_PIN, on ? BUZZER_TONE_HZ : 0);
+  else                digitalWrite(BUZZER_PIN, on ? HIGH : LOW);
+}
+
+void shortBeeps(int n) { beepsLeft = n * 2; beepUntil = 0; }
+
+// Non-blocking. While hot: three 200 ms beeps, 1.5 s pause (alarm wins).
+// Otherwise any short beeps that were asked for (power-on, low battery).
+void updateBuzzer() {
+  unsigned long now = millis();
+  if (shutdownTriggered) { buzzer(false); buzzStep = 0; beepsLeft = 0; return; }
+  if (tempAlert) {
+    static const unsigned int pattern[] = {200, 200, 200, 200, 200, 1500};
+    if (now < buzzStepAt) return;
+    buzzer(buzzStep % 2 == 0 && buzzStep < 5);     // steps 0,2,4 = beep
+    buzzStepAt = now + pattern[buzzStep];
+    buzzStep = (buzzStep + 1) % 6;
+    return;
+  }
+  buzzStep = 0;
+  if (beepsLeft > 0) {
+    if (now < beepUntil) return;
+    buzzer(beepsLeft % 2 == 0);                    // on, off, on, off ...
+    beepUntil = now + 150;
+    beepsLeft--;
+    return;
+  }
+  buzzer(false);
+}
+
+// ── TEMPERATURE (LM35: 10 mV per degree C) (v2) ────────────
+void readTemperature() {
+  unsigned long now = millis();
+  if (now - lastTempRead < TEMP_READ_MS) return;
+  lastTempRead = now;
+
+  // Median of 15 samples: motor / servo noise on the ADC cannot move it.
+  uint16_t v[15];
+  for (int i = 0; i < 15; i++) { v[i] = analogReadMilliVolts(TEMP_PIN); delayMicroseconds(200); }
+  for (int i = 1; i < 15; i++) {
+    uint16_t x = v[i]; int j = i - 1;
+    while (j >= 0 && v[j] > x) { v[j + 1] = v[j]; j--; }
+    v[j + 1] = x;
+  }
+  float c = v[7] / 10.0f;
+
+  if (c < TEMP_SENSOR_MIN || c > TEMP_SENSOR_MAX) {   // unplugged / broken wire
+    if (!tempFault) {
+      tempFault = true;
+      Serial.printf("[TEMP] sensor not reading right (%u mV) - check the LM35 wiring\n", v[7]);
+      PiSerial.println("TEMP_SENSOR:FAULT");
+    }
+    tempHotCount = 0;
+    if (tempAlert) { tempAlert = false; PiSerial.println("TEMP_OK:0.0"); }
+    tempC = NAN;
+    return;                                   // never alarm on a dead sensor
+  }
+  if (tempFault) { tempFault = false; PiSerial.println("TEMP_SENSOR:OK"); }
+  bool jumped = false;
+  if (!isnan(tempC) && fabsf(c - tempC) > TEMP_MAX_STEP_C) {
+    if (++tempJumpCount < TEMP_JUMP_CONFIRM) return;  // a spike, not heat
+    jumped = true;                            // it stayed there: it is real
+  }
+  tempJumpCount = 0;
+  tempC = (isnan(tempC) || jumped) ? c : tempC * 0.7f + c * 0.3f;
+
+  if (!tempAlert) {
+    tempHotCount = (tempC >= TEMP_ALERT_C) ? tempHotCount + 1 : 0;
+    if (tempHotCount >= 3) {                  // 1.5 s above the limit
+      tempAlert = true;
+      buzzStep = 0; buzzStepAt = 0;
+      Serial.print("[TEMP] HIGH TEMPERATURE: "); Serial.println(tempC, 1);
+      PiSerial.print("TEMP_ALERT:"); PiSerial.println(tempC, 1);
+    }
+  } else if (tempC < TEMP_CLEAR_C) {
+    tempAlert = false;
+    tempHotCount = 0;
+    Serial.print("[TEMP] back to normal: "); Serial.println(tempC, 1);
+    PiSerial.print("TEMP_OK:"); PiSerial.println(tempC, 1);
+  }
+
+  if (now - lastTempReport >= TEMP_REPORT_MS) {
+    lastTempReport = now;
+    PiSerial.print("TEMP:"); PiSerial.println(tempC, 1);
+  }
+}
+
+// ── BATTERY (v2) ───────────────────────────────────────────
+int batPercentFromMv(float mv) {
+  if (mv <= BAT_TABLE_MV[0])  return 0;
+  if (mv >= BAT_TABLE_MV[10]) return 100;
+  for (int i = 0; i < 10; i++) {
+    if (mv < BAT_TABLE_MV[i + 1]) {
+      float f = (mv - BAT_TABLE_MV[i]) / (float)(BAT_TABLE_MV[i + 1] - BAT_TABLE_MV[i]);
+      return (int)(i * 10 + f * 10 + 0.5f);
+    }
+  }
+  return 100;
+}
+
+void readBattery() {
+  unsigned long now = millis();
+  if (now - lastBatRead < BAT_READ_MS) return;
+  lastBatRead = now;
+  if (now < 3000) return;                     // power-on: let the reading settle
+
+  bool idle = !robotMoving && now - motorsStoppedAt >= BAT_IDLE_MS;
+  if (idle || isnan(batMv)) {                 // first reading always
+    uint32_t mv = 0;
+    for (int i = 0; i < 16; i++) mv += analogReadMilliVolts(BAT_PIN);
+    float m = mv / 16.0f + BAT_CAL_MV;
+    if (m < BAT_SENSOR_MIN_MV) {
+      if (!batFault) {
+        batFault = true;
+        Serial.println("[BAT] no reading on BAT_PIN - check the divider");
+        PiSerial.println("BAT_SENSOR:FAULT");
+      }
+      return;
+    }
+    if (batFault) { batFault = false; PiSerial.println("BAT_SENSOR:OK"); }
+    batMv = isnan(batMv) ? m : batMv * 0.8f + m * 0.2f;
+
+    int p = batPercentFromMv(batMv);
+    if (batPct < 0 || abs(p - batPct) >= 2 || p == 0 || p == 100) batPct = p;
+
+    if (!batLow && batPct <= BAT_LOW_PCT) {
+      batLow = true;
+      lastLowBeep = 0;                        // beep now
+      Serial.print("[BAT] LOW: "); Serial.print(batPct); Serial.println("%");
+      PiSerial.print("BAT_LOW:"); PiSerial.println(batPct);
+    } else if (batLow && batPct >= BAT_LOW_CLEAR) {
+      batLow = false;
+      PiSerial.print("BAT_OK:"); PiSerial.println(batPct);
+    }
+  }
+  if (batLow && !batFault && (lastLowBeep == 0 || now - lastLowBeep >= BAT_LOW_BEEP_MS)) {
+    lastLowBeep = now;
+    shortBeeps(2);
+  }
+
+  if (batPct >= 0 && (lastBatReport == 0 || now - lastBatReport >= BAT_REPORT_MS)) {
+    lastBatReport = now;
+    PiSerial.print("BAT:"); PiSerial.print(batPct);
+    PiSerial.print(":"); PiSerial.println(batMv * BAT_DIVIDER / 1000.0f, 2);
+  }
+}
+
+// ── SAFETY SHUTDOWN (v2) ───────────────────────────────────
+void checkSafety() {
+  static unsigned long hotSince = 0, lowSince = 0;
+  if (shutdownTriggered) return;
+  unsigned long now = millis();
+  char reason[24];
+
+  bool hot = !tempFault && !isnan(tempC) && tempC >= TEMP_SHUTDOWN_C;
+  if (!hot) hotSince = 0;
+  else if (hotSince == 0) hotSince = now;
+  else if (now - hotSince >= SAFETY_HOLD_MS) {
+    snprintf(reason, sizeof(reason), "TEMP:%.1f", tempC);
+    hotSince = lowSince = 0;
+    startShutdown(false, reason);
+    return;
+  }
+
+  bool low = !batFault && batPct >= 0 && batPct < BAT_SHUTDOWN_PCT;
+  if (!low) lowSince = 0;
+  else if (lowSince == 0) lowSince = now;
+  else if (now - lowSince >= SAFETY_HOLD_MS) {
+    snprintf(reason, sizeof(reason), "BATTERY:%d", batPct);
+    hotSince = lowSince = 0;
+    startShutdown(false, reason);
   }
 }
 
@@ -460,7 +732,15 @@ void setup() {
                                            // (plus 10k to 3.3V on the board)
   Serial.begin(115200);
   PiSerial.begin(115200, SERIAL_8N1, 18, 17);
-  Serial.println("[LATCH] ON - power held");
+  Serial.println("[LATCH] ON - power held (GPIO 36)");
+
+  // v2: buzzer, LM35, battery
+  if (BUZZER_PASSIVE) ledcAttach(BUZZER_PIN, BUZZER_TONE_HZ, 8);
+  else { pinMode(BUZZER_PIN, OUTPUT); digitalWrite(BUZZER_PIN, LOW); }
+  analogSetPinAttenuation(TEMP_PIN, ADC_11db);   // full 0-3.1 V range
+  analogSetPinAttenuation(BAT_PIN,  ADC_11db);   // battery: 2.26-2.94 V at the pin
+  Serial.printf("[TEMP] LM35 on GPIO %d, alarm at %.0f C\n", TEMP_PIN, TEMP_ALERT_C);
+  Serial.printf("[BAT] divider on GPIO %d, low at %d %%\n", BAT_PIN, BAT_LOW_PCT);
   Serial.println("[BTN] Shutdown button ready");
 
   delay(100);
@@ -501,6 +781,7 @@ void setup() {
   delay(200);
   homeServos();
 
+  shortBeeps(1);                              // v2: the buzzer works
   Serial.println("[SYSTEM] Giya ready");
   PiSerial.println("Giya ready.");
 }
@@ -512,6 +793,10 @@ void loop() {
   if (!shutdownTriggered) readLuna();   // no greetings while going down
   handleSerial();
   updateServos();
+  readTemperature();                          // v2
+  readBattery();
+  checkSafety();
+  updateBuzzer();
 
   // Watchdog
   if (millis() - lastCmdTime > 500 && robotMoving) {
@@ -526,6 +811,10 @@ void loop() {
     Serial.print(" Obs:"); Serial.print(obstacleAhead);
     Serial.print(" HW:"); Serial.print(hardwareEnabled);
     Serial.print(" Dir:"); Serial.print(currentDir);
+    Serial.print(" Temp:"); Serial.print(tempC, 1);
+    Serial.print(tempAlert ? "C(ALERT)" : "C");
+    Serial.print(" Bat:"); Serial.print(batPct);
+    Serial.print("% pack="); Serial.print(batMv * BAT_DIVIDER / 1000.0f, 2);
     Serial.print(" Btn:"); Serial.println(digitalRead(SHUTDOWN_BTN));
   }
 }
