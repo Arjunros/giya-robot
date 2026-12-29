@@ -1950,5 +1950,9 @@ def start_server():
         print("[HTTP]     sudo lsof -i :5000")
         os._exit(1)          # let systemd restart us rather than run broken
 
+# ── Talk to Giya from the phone (v1.4.2) - see voice_ask.py ─────────
+from voice_ask import voice_bp
+app.register_blueprint(voice_bp)
+
 if __name__ == '__main__':
     start_server()
