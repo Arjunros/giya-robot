@@ -530,7 +530,28 @@ class _Endpointer:
 
 
 
-def _read_until_endpoint(proc, ep):
+class _S32StereoToS16Mono:
+    """v1.4.3 (from Ben): INMP441 stream (48 kHz, 2 ch, S32_LE; the mic is on
+    the first channel) -> 48 kHz mono S16_LE, the same as sox 'remix 1' +
+    '-b 16', but on the fly - so the pause detection works on the INMP441
+    too, not only on the wireless lav (it used fixed 3 s clips)."""
+
+    def __init__(self):
+        import numpy
+        self.np = numpy
+        self.rest = b""
+
+    def __call__(self, chunk):
+        data = self.rest + chunk
+        n = len(data) // 8 * 8
+        self.rest = data[n:]
+        if not n:
+            return b""
+        left = self.np.frombuffer(data[:n], dtype="<i4")[0::2]
+        return (left >> 16).astype("<i2").tobytes()
+
+
+def _read_until_endpoint(proc, ep, conv=None):
     """'done', 'stall', 'eof' or 'deadline'. max_s counts audio received; the
     real-time deadline guarantees a return from a device that trickles."""
     fd = proc.stdout.fileno()
@@ -545,6 +566,8 @@ def _read_until_endpoint(proc, ep):
         chunk = os.read(fd, 65536)
         if not chunk:
             return "eof"
+        if conv is not None:
+            chunk = conv(chunk)
         if ep.feed(chunk):
             return "done"
 
@@ -602,9 +625,10 @@ def _record_until_silence(min_s, silence_s, no_speech_s, max_s,
         ep = _Endpointer(min_s, silence_s, no_speech_s, max_s,
                          saved_floor=_saved_floor.get(mic_dev),
                          speech_max_s=speech_max_s)
+        conv = _S32StereoToS16Mono() if pref["convert"] else None
         proc = subprocess.Popen(rec_cmd, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, bufsize=0)
-        outcome = _read_until_endpoint(proc, ep)
+        outcome = _read_until_endpoint(proc, ep, conv)
     except Exception as e:
         print(f"[MIC] Exception: {e}")
     finally:
@@ -649,7 +673,7 @@ def _vad_usable():
     if listen_mode() == "fixed":
         return False
     _, pref = _pick_mic()
-    return bool(pref) and not pref["convert"]     # lav yes, INMP441 no
+    return bool(pref)            # v1.4.3: lav and INMP441 (converted on the fly)
 
 
 def record_utterance():

@@ -1950,6 +1950,16 @@ def start_server():
         print("[HTTP]     sudo lsof -i :5000")
         os._exit(1)          # let systemd restart us rather than run broken
 
+# ── ChatGPT on / off from the app (v1.4.3, as Lisa and Ben) ─────────
+@app.route('/online_chat', methods=['GET'])
+def handle_online_chat():
+    enabled = (request.args.get('enabled') or request.args.get('value') or 'false').lower()
+    on = enabled in ('true', '1', 'on', 'yes', 'up')
+    save_settings({'chatgpt_enabled': on})
+    print(f"[AI] online chat (ChatGPT) {'ON' if on else 'OFF'} from the app")
+    return jsonify({"status": "ok", "enabled": "true" if on else "false"}), 200
+
+
 # ── Talk to Giya from the phone (v1.4.2) - see voice_ask.py ─────────
 from voice_ask import voice_bp
 app.register_blueprint(voice_bp)

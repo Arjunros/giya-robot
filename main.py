@@ -389,6 +389,13 @@ def qa_mode(question=None):
         set_eye("speaking")
         speak(answer)
     else:
+        if not load_settings().get("chatgpt_enabled", True):   # v1.4.3: app switch
+            print("[QA] not found locally and online chat is off")
+            set_eye("speaking")
+            speak("I don't know that one, and A I chat is turned off. "
+                  "You can enable it from the Speech A I page.")
+            set_eye("idle")
+            return
         print("[QA] Not found locally - asking GPT...")
         set_eye("thinking")
         t, result, cancel = _ask_in_background(ask_gpt, question)
